@@ -9,13 +9,14 @@ import { FetchError } from './fetcher.js';
 import type { Guide, GuideStore, Programme } from './guide.js';
 import { headerGuideUrls, type M3uPlaylist } from './m3u.js';
 import { MatchCache, type GuideMatch } from './matcher.js';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { FollowSession, firstVariant, mediaSegments, type SourceSegment } from './follow.js';
 import { guessKind, isPlaylistUrl, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
 import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.7.3';
+export const ADDON_VERSION = '0.7.4';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -249,6 +250,19 @@ export function createApp(options: AppOptions): Hono {
   // Which channels are playing through the relay, per playlist.
   const lastSeen = new Map<string, number>();
   const openStreams = new Map<string, number>();
+  /** Which devices asked for each channel recently: "address · player" → time. */
+  const clientsSeen = new Map<string, Map<string, number>>();
+  const clientOf = (c: Context): string => {
+    let address = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip');
+    if (!address) {
+      try {
+        address = getConnInfo(c).remote.address;
+      } catch {
+        // Not running under the Node server (tests).
+      }
+    }
+    return `${address ?? 'unknown address'} · ${c.req.header('user-agent') ?? 'unknown player'}`;
+  };
   const watchKey = (config: UserConfig, channelId: string) => `${config.m3uUrl}\n${channelId}`;
   /**
    * When a TV tuned to a channel: when it asked for the channel's streams, or
@@ -550,12 +564,16 @@ export function createApp(options: AppOptions): Hono {
       if (idle) {
         tunedAt.set(key, Math.max(tunedAt.get(key) ?? 0, Date.now()));
         const channelId = target.channel;
-        const client = c.req.header('user-agent') ?? 'unknown player';
+        const client = clientOf(c);
         void channelsFor(config)
           .then((all) => log(`Relay: ${client} started ${all.find((ch) => ch.id === channelId)?.name ?? channelId}`))
           .catch(() => {});
       }
       lastSeen.set(key, Date.now());
+      const seenBy = clientsSeen.get(key) ?? new Map<string, number>();
+      seenBy.set(clientOf(c), Date.now());
+      for (const [client, at] of seenBy) if (Date.now() - at > WATCHING_WINDOW_MS) seenBy.delete(client);
+      clientsSeen.set(key, seenBy);
       if (target.kind === 'stream') {
         openStreams.set(key, (openStreams.get(key) ?? 0) + 1);
         let finished = false;
@@ -623,6 +641,7 @@ export function createApp(options: AppOptions): Hono {
       followSessions.set(config.m3uUrl, session);
     }
     session.polledAt = Date.now();
+    session.polledBy = clientOf(c);
     // When the other TV stops, keep showing its last channel rather than the slate.
     const followed = primary ?? channels.find((ch) => ch.id === session.source);
 
@@ -694,6 +713,9 @@ export function createApp(options: AppOptions): Hono {
           tunedIn: ago(tunedAt.get(key)),
           lastRequest: ago(lastSeen.get(key)),
           openTsStreams: openStreams.get(key) ?? 0,
+          recentDevices: [...(clientsSeen.get(key) ?? new Map<string, number>())]
+            .filter(([, at]) => now - at <= WATCHING_WINDOW_MS)
+            .map(([client, at]) => `${client} (${ago(at)})`),
         };
       })
       .sort((a, b) => a.tunedIn.localeCompare(b.tunedIn, undefined, { numeric: true }));
@@ -704,7 +726,11 @@ export function createApp(options: AppOptions): Hono {
       relay: relayOn(config),
       watchingNowShouldShow: primaryChannel(config, channels)?.name ?? 'nothing (slate)',
       watchingNowIsOn: session
-        ? { source: channels.find((ch) => ch.id === session.source)?.name ?? session.source, lastPolled: ago(session.polledAt) }
+        ? {
+            source: channels.find((ch) => ch.id === session.source)?.name ?? session.source,
+            lastPolled: ago(session.polledAt),
+            by: session.polledBy,
+          }
         : 'not opened yet',
       channels: active,
     });
