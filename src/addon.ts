@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { buildChannels, channelGroups, ID_PREFIX, type Channel, type ChannelSource } from './channels.js';
@@ -13,14 +14,35 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.4.0';
+export const ADDON_VERSION = '0.5.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
-/** Genre option listing the channels playing through the relay right now. */
-export const WATCHING_GENRE = '▶ Watching now';
+/** A virtual channel that plays whatever another TV is watching through the relay. */
+export const WATCHING_ID = `${ID_PREFIX}_watching`;
+const WATCHING_NAME = '▶ Watching now';
 /** A channel counts as watched for this long after its last relayed request. */
 const WATCHING_WINDOW_MS = 30_000;
+/** Length of the "nothing is playing" slate segment, in seconds. */
+const SLATE_SECONDS = 10;
+const SLATE_SEGMENT = readFileSync(new URL('../assets/nothing-playing.ts', import.meta.url));
+const WATCHING_LOGO = readFileSync(new URL('../assets/watching-now.png', import.meta.url));
+
+/** A live playlist that repeats the slate forever, so players never reach an end. */
+export function slatePlaylist(now: number): string {
+  const sequence = Math.floor(now / (SLATE_SECONDS * 1000));
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    `#EXT-X-TARGETDURATION:${SLATE_SECONDS}`,
+    `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    `#EXT-X-DISCONTINUITY-SEQUENCE:${sequence}`,
+  ];
+  for (let i = 0; i < 3; i++) {
+    lines.push('#EXT-X-DISCONTINUITY', `#EXTINF:${SLATE_SECONDS}.0,`, `segment.ts?n=${sequence + i}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
@@ -225,17 +247,35 @@ export function createApp(options: AppOptions): Hono {
   const lastSeen = new Map<string, number>();
   const openStreams = new Map<string, number>();
   const watchKey = (config: UserConfig, channelId: string) => `${config.m3uUrl}\n${channelId}`;
-  const isWatched = (config: UserConfig, channelId: string) => {
-    const key = watchKey(config, channelId);
-    return (openStreams.get(key) ?? 0) > 0 || Date.now() - (lastSeen.get(key) ?? 0) < WATCHING_WINDOW_MS;
-  };
   const relayOn = (config: UserConfig) => config.proxyStreams && Boolean(secret);
-  /** Applies the genre extra, including the Watching now option. */
-  const byGenre = (config: UserConfig, channels: Channel[], genre?: string) => {
-    if (!genre) return channels;
-    if (genre === WATCHING_GENRE) return channels.filter((channel) => isWatched(config, channel.id));
-    return channels.filter((channel) => channel.group === genre);
-  };
+  /** Channels playing through the relay now, most recently active first. */
+  const watchedChannels = (config: UserConfig, channels: Channel[]) =>
+    channels
+      .map((channel) => {
+        const key = watchKey(config, channel.id);
+        const open = (openStreams.get(key) ?? 0) > 0;
+        const seen = lastSeen.get(key) ?? 0;
+        return { channel, at: open ? Infinity : seen, live: open || Date.now() - seen < WATCHING_WINDOW_MS };
+      })
+      .filter((w) => w.live)
+      .sort((a, b) => b.at - a.at)
+      .map((w) => w.channel);
+  /** Puts the Watching now channel first when the relay is on. */
+  const withWatching = (config: UserConfig, base: string, channels: Channel[]): Channel[] =>
+    relayOn(config)
+      ? [
+          {
+            id: WATCHING_ID,
+            name: WATCHING_NAME,
+            logo: `${base}/static/watching-now.png`,
+            tvgShift: 0,
+            sources: [],
+          },
+          ...channels,
+        ]
+      : channels;
+  const byGenre = (channels: Channel[], genre?: string) =>
+    genre ? channels.filter((channel) => channel.group === genre) : channels;
   const app = new Hono();
 
   // Lets browser pages on public sites (such as a hosted AIOStreams) call an
@@ -288,6 +328,22 @@ export function createApp(options: AppOptions): Hono {
 
   app.get('/', (c) => c.redirect('/configure'));
   app.get('/health', (c) => c.json({ ok: true }));
+  app.get('/static/watching-now.png', (c) => {
+    c.header('Cache-Control', 'public, max-age=86400');
+    return c.body(new Uint8Array(WATCHING_LOGO), 200, { 'content-type': 'image/png' });
+  });
+  app.get('/slate/index.m3u8', (c) =>
+    c.body(slatePlaylist(Date.now()), 200, {
+      'content-type': 'application/vnd.apple.mpegurl',
+      'cache-control': 'no-store',
+    }),
+  );
+  app.get('/slate/segment.ts', (c) =>
+    c.body(new Uint8Array(SLATE_SEGMENT), 200, {
+      'content-type': 'video/mp2t',
+      'cache-control': 'public, max-age=86400',
+    }),
+  );
   app.get('/configure', (c) => c.html(configurePage({ encrypted: Boolean(secret) })));
   app.get('/:config/configure', (c) => c.redirect('/configure'));
   app.get('/manifest.json', (c) => c.json(buildManifest(undefined, [])));
@@ -305,7 +361,6 @@ export function createApp(options: AppOptions): Hono {
     let genres: string[] = [];
     try {
       genres = channelGroups(await channelsFor(config));
-      if (relayOn(config)) genres.unshift(WATCHING_GENRE);
     } catch (error) {
       // Still serve the manifest so the addon installs; the catalog reports the error.
       log(`Manifest built without groups: ${(error as Error).message}`);
@@ -319,25 +374,39 @@ export function createApp(options: AppOptions): Hono {
     if (c.req.param('type') !== 'tv' || id !== CATALOG_ID) return c.json({ metas: [] }, 404);
     const extra = parseExtra(extraSegment);
 
+    const base = baseUrlFor(c, options.baseUrl);
     if (extra.date === undefined) {
-      const channels = byGenre(config, await channelsFor(config), extra.genre);
-      if (extra.genre === WATCHING_GENRE) c.header('Cache-Control', 'no-store');
-      else cached(c, 300);
+      const channels = byGenre(withWatching(config, base, await channelsFor(config)), extra.genre);
+      cached(c, 300);
       return c.json({ metas: channels.slice(extra.skip, extra.skip + PAGE_SIZE).map((ch) => channelMeta(ch)) });
     }
 
     // Guide request: the same channels and pages as the list, each with that UTC day's programmes.
     const lineup = await lineupFor(config);
-    let channels = lineup.channels;
+    let channels = withWatching(config, base, lineup.channels);
     if (extra.ids) {
       const wanted = new Set(extra.ids);
       channels = channels.filter((channel) => wanted.has(channel.id));
     } else {
-      channels = byGenre(config, channels, extra.genre).slice(extra.skip, extra.skip + PAGE_SIZE);
+      channels = byGenre(channels, extra.genre).slice(extra.skip, extra.skip + PAGE_SIZE);
     }
     const dayStart = extra.date;
     const dayEnd = dayStart + DAY;
     const metasDetailed = channels.map((channel) => {
+      if (channel.id === WATCHING_ID) {
+        const start = new Date(dayStart).toISOString();
+        const videos = [
+          {
+            id: `${WATCHING_ID}:${Math.floor(dayStart / 1000)}`,
+            title: 'Whatever another TV is watching',
+            released: start,
+            startTime: start,
+            endTime: new Date(dayEnd).toISOString(),
+            overview: 'Plays the channel another TV is watching through this addon, sharing its connection.',
+          },
+        ];
+        return { ...channelMeta(channel), videos };
+      }
       const match = lineup.matches.get(channel.id);
       const shiftMs = (config.timeShift + channel.tvgShift) * HOUR;
       const videos = match
@@ -347,8 +416,7 @@ export function createApp(options: AppOptions): Hono {
         : [];
       return { ...channelMeta(channel, match), videos };
     });
-    if (extra.genre === WATCHING_GENRE) c.header('Cache-Control', 'no-store');
-    else cached(c, 900);
+    cached(c, 900);
     return c.json({ metasDetailed });
   };
 
@@ -362,7 +430,8 @@ export function createApp(options: AppOptions): Hono {
   app.get('/:config/meta/:type/:id{[^/]+\\.json}', async (c) => {
     const config = decodeConfig(c.req.param('config'), secret);
     const id = stripJson(c.req.param('id'));
-    const channel = (await channelsFor(config)).find((ch) => ch.id === id);
+    const channels = withWatching(config, baseUrlFor(c, options.baseUrl), await channelsFor(config));
+    const channel = channels.find((ch) => ch.id === id);
     if (!channel) return c.json({ meta: null }, 404);
     cached(c, 300);
     return c.json({ meta: channelMeta(channel) });
@@ -385,6 +454,29 @@ export function createApp(options: AppOptions): Hono {
     const config = decodeConfig(c.req.param('config'), secret);
     const id = stripJson(c.req.param('id'));
     const channels = await channelsFor(config);
+
+    if (relayOn(config) && (id === WATCHING_ID || id.startsWith(`${WATCHING_ID}:`))) {
+      c.header('Cache-Control', 'no-store');
+      const opts = streamOptions(c, config);
+      const watched = watchedChannels(config, channels);
+      if (watched.length === 0) {
+        return c.json({
+          streams: [
+            {
+              url: `${baseUrlFor(c, options.baseUrl)}/slate/index.m3u8`,
+              name: opts.addonName,
+              description: 'Nothing is playing right now',
+            },
+          ],
+        });
+      }
+      // The most recently watched channel plays first; the others are alternatives.
+      return c.json({
+        streams: watched.flatMap((ch) =>
+          channelStreams(ch, opts).map((stream) => ({ ...stream, description: `Now watching: ${ch.name}\n${stream.description}` })),
+        ),
+      });
+    }
 
     const channel = channels.find((ch) => ch.id === id);
     if (channel) {

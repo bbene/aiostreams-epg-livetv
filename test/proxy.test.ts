@@ -154,24 +154,53 @@ describe('proxy route', () => {
     expect(count('/hls/tok123/low/seg1.ts')).toBe(1);
   });
 
-  it('lists channels being relayed under Watching now', async () => {
+  it('adds a Watching now channel that plays what another TV is watching', async () => {
     const { app, cfg } = setup(true);
-    const manifest = (await (await app.request(`/${cfg}/manifest.json`)).json()) as any;
-    expect(manifest.catalogs[0].extra[0].options[0]).toBe('▶ Watching now');
-    const watching = `/${cfg}/catalog/tv/channels/genre=${encodeURIComponent('▶ Watching now')}.json`;
-    expect(((await (await app.request(watching)).json()) as any).metas).toEqual([]);
+    const list = ((await (await app.request(`/${cfg}/catalog/tv/channels.json`)).json()) as any).metas;
+    expect(list.map((m: any) => m.id)).toEqual(['epgx:_watching', 'epgx:7']);
+    expect(list[0]).toMatchObject({ name: '▶ Watching now', logo: 'https://tv.example/static/watching-now.png' });
 
+    // Nothing watched yet: the slate.
+    const idle = await app.request(`/${cfg}/stream/tv/epgx:_watching.json`);
+    expect(idle.headers.get('cache-control')).toBe('no-store');
+    expect(((await idle.json()) as any).streams).toEqual([
+      { url: 'https://tv.example/slate/index.m3u8', name: 'Live TV (M3U + EPG)', description: 'Nothing is playing right now' },
+    ]);
+
+    // Another TV starts channel 7.
     const streams = ((await (await app.request(`/${cfg}/stream/tv/epgx:7.json`)).json()) as any).streams;
     await (await app.request(local(streams[0].url))).text();
-    const response = await app.request(watching);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(((await response.json()) as any).metas.map((m: any) => m.id)).toEqual(['epgx:7']);
+    const busy = ((await (await app.request(`/${cfg}/stream/tv/epgx:_watching.json`)).json()) as any).streams;
+    expect(busy).toHaveLength(2);
+    expect(busy[0].description).toBe('Now watching: Seven\nSeven\nHLS');
+    expect(busy[0].url.startsWith(`https://tv.example/${cfg}/proxy/`)).toBe(true);
+
+    // Its guide row covers the whole day, and it is on the same page with or without a date.
+    const guide = ((await (await app.request(`/${cfg}/catalog/tv/channels/date=2026-12-17.json`)).json()) as any).metasDetailed;
+    expect(guide.map((m: any) => m.id)).toEqual(['epgx:_watching', 'epgx:7']);
+    expect(guide[0].videos[0]).toMatchObject({
+      startTime: '2026-12-17T00:00:00.000Z',
+      endTime: '2026-12-18T00:00:00.000Z',
+      title: 'Whatever another TV is watching',
+    });
   });
 
-  it('leaves Watching now out when the relay is off', async () => {
+  it('serves an endless slate playlist and its segment', async () => {
+    const { app } = setup(true);
+    const playlist = await (await app.request('/slate/index.m3u8')).text();
+    expect(playlist).toContain('#EXT-X-TARGETDURATION:10');
+    expect(playlist).not.toContain('#EXT-X-ENDLIST');
+    expect(playlist.match(/segment\.ts\?n=\d+/g)).toHaveLength(3);
+    const segment = await app.request('/slate/segment.ts');
+    expect(segment.headers.get('content-type')).toBe('video/mp2t');
+    expect(new Uint8Array(await segment.arrayBuffer())[0]).toBe(0x47);
+    expect((await app.request('/static/watching-now.png')).headers.get('content-type')).toBe('image/png');
+  });
+
+  it('has no Watching now channel when the relay is off', async () => {
     const { app, cfg } = setup(false);
-    const manifest = (await (await app.request(`/${cfg}/manifest.json`)).json()) as any;
-    expect(manifest.catalogs[0].extra[0].options).not.toContain('▶ Watching now');
+    const list = ((await (await app.request(`/${cfg}/catalog/tv/channels.json`)).json()) as any).metas;
+    expect(list.map((m: any) => m.id)).toEqual(['epgx:7']);
   });
 
   it('reports upstream failures as 502', async () => {
