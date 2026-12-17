@@ -14,6 +14,7 @@ describe('config', () => {
       groups: [],
       showSeparators: false,
       xtreamHls: true,
+      proxyStreams: false,
       timeShift: 0,
       overrides: {},
       name: 'My TV',

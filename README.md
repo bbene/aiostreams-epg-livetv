@@ -11,6 +11,8 @@ A self-hosted [AIOStreams Live TV](https://aiostreams.org/reference/addon-protoc
 - Hides separator rows such as `### LOCAL NETWORKS ###` and generator info channels, unless you turn them on.
 - Shows a TV guide from one or more XMLTV files, matched to channels by `tvg-id`, then by name, with manual overrides.
 - Imports large guides (a 180 MB EPGenius guide imports in about 4 seconds) into a SQLite cache that survives restarts, and refreshes them every 4 hours in the background.
+- Offers the HLS (`.m3u8`) version of Xtream live streams first, with the original `.ts` as a fallback.
+- Optional stream relay for browser players (see below).
 - Accepts Google Drive share links and gzipped files.
 - Passes `#EXTVLCOPT` user-agent and referrer lines to players as proxy headers.
 - Encrypts your settings in the addon URL, because playlists usually contain provider credentials.
@@ -42,6 +44,19 @@ Open `http://localhost:7000/configure`, paste your playlist URL, and copy the ma
 | `MAX_SOURCE_MB` | `300` | Largest playlist or guide the addon will download, after unzipping |
 | `CACHE_DIR` | `/data` in Docker, `./cache` otherwise | Where imported guides are kept |
 
+## Browser players and the stream relay
+
+Native apps (Stremio, Jellyfin, VLC) play provider streams directly. Browser players, such as the AIOStreams web client, can't: providers don't send CORS headers, and an `https` page won't load `http` video.
+
+Turn on **Relay streams through this server** on `/configure` to fix this. Streams then go through the addon, which:
+
+- rewrites HLS playlists so every segment also comes through the addon,
+- sends the provider's required headers (user agent, referrer) itself,
+- adds CORS headers,
+- replaces provider URLs (which contain your login) with encrypted tokens.
+
+The relay needs `SECRET_KEY`, and for browsers the addon must be served over `https`, usually through your reverse proxy with `BASE_URL` set to that address. All video passes through your server, so it uses your server's bandwidth.
+
 ## Using it with EPGenius
 
 1. Set up your playlist on EPGenius and copy the Google Drive link it gives you.
@@ -63,6 +78,7 @@ EPGenius does not supply stream credentials. They come from your own provider.
 | `/{config}/meta/tv/{id}.json` | One channel |
 | `/{config}/stream/tv/{id}.json` | The channel's streams |
 | `/{config}/debug` | Which channels matched a guide, and how |
+| `/{config}/proxy/{token}/{file}` | Stream relay, when turned on |
 | `/health` | Health check |
 
 ## Development

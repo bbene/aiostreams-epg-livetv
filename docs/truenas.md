@@ -52,3 +52,11 @@ The `latest` tag follows the main branch. TrueNAS does not show an update badge 
 If your app was installed without `pull_policy: always`, open it in **Apps**, choose **Edit**, add that line under `image:`, and save. Saving redeploys the app and pulls the image.
 
 To stay on a release, replace `latest` with a version such as `1.0.0`.
+
+## Playing in browsers (https)
+
+To play channels in the AIOStreams web client, the addon must be reachable over `https` and the stream relay must be on:
+
+1. Point your reverse proxy (Nginx Proxy Manager, Traefik, Caddy and so on) at `http://<truenas-ip>:7000`, for example as `https://livetv.example.com`. No special settings are needed; streaming responses work with the defaults.
+2. Set `BASE_URL` in the app's YAML to that https address and save.
+3. Open `https://livetv.example.com/configure`, tick **Relay streams through this server**, and install the new manifest URL in AIOStreams in place of the old one.

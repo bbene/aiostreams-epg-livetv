@@ -8,10 +8,11 @@ import { FetchError } from './fetcher.js';
 import type { Guide, GuideStore, Programme } from './guide.js';
 import { headerGuideUrls, type M3uPlaylist } from './m3u.js';
 import { MatchCache, type GuideMatch } from './matcher.js';
+import { isPlaylist, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.2.0';
+export const ADDON_VERSION = '0.3.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -96,9 +97,16 @@ export function xtreamHlsUrl(url: string): string | undefined {
   return match ? `${match[1]}.m3u8` : undefined;
 }
 
-function channelStreams(channel: Channel, addonName: string, xtreamHls: boolean) {
+interface StreamOptions {
+  addonName: string;
+  xtreamHls: boolean;
+  /** Turns an upstream URL into a proxied one; undefined means streams go direct. */
+  proxy?: (target: ProxyTarget) => string;
+}
+
+function channelStreams(channel: Channel, options: StreamOptions) {
   const variants = channel.sources.flatMap((source): { source: ChannelSource; url: string; format?: string }[] => {
-    const hls = xtreamHls ? xtreamHlsUrl(source.url) : undefined;
+    const hls = options.xtreamHls ? xtreamHlsUrl(source.url) : undefined;
     return hls
       ? [
           { source, url: hls, format: 'HLS' },
@@ -109,14 +117,25 @@ function channelStreams(channel: Channel, addonName: string, xtreamHls: boolean)
   return variants.map(({ source, url, format }) => {
     const hls = /\.m3u8(\?|$)/i.test(url);
     const hasHeaders = Object.keys(source.headers).length > 0;
+    const description = format ? `${source.title}\n${format}` : source.title;
+    const behaviorHints = { bingeGroup: `${ADDON_ID}:${channel.id}` };
+    if (options.proxy) {
+      // The proxy sends the provider's headers itself and adds CORS, so HLS is web-ready.
+      return {
+        url: options.proxy({ url, headers: source.headers }),
+        name: options.addonName,
+        description,
+        behaviorHints: { ...behaviorHints, notWebReady: hls ? undefined : true },
+      };
+    }
     return {
       url,
-      name: addonName,
-      description: format ? `${source.title}\n${format}` : source.title,
+      name: options.addonName,
+      description,
       behaviorHints: {
+        ...behaviorHints,
         notWebReady: !hls || hasHeaders ? true : undefined,
         proxyHeaders: hasHeaders ? { request: source.headers } : undefined,
-        bingeGroup: `${ADDON_ID}:${channel.id}`,
       },
     };
   });
@@ -324,30 +343,93 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ meta: channelMeta(channel) });
   });
 
+  const streamOptions = (c: Context, config: UserConfig): StreamOptions => {
+    const base = baseUrlFor(c, options.baseUrl);
+    const configSegment = c.req.param('config')!;
+    let proxy: StreamOptions['proxy'];
+    if (config.proxyStreams && secret) {
+      proxy = (target) => `${base}/${configSegment}/proxy/${sealTarget(target, secret)}/${proxyFileName(target.url)}`;
+    } else if (config.proxyStreams) {
+      log('Stream proxy is on in the config but the server has no SECRET_KEY: serving direct streams');
+    }
+    return { addonName: config.name ?? DEFAULT_NAME, xtreamHls: config.xtreamHls, proxy };
+  };
+
   app.get('/:config/stream/:type/:id{[^/]+\\.json}', async (c) => {
     const config = decodeConfig(c.req.param('config'), secret);
     const id = stripJson(c.req.param('id'));
     const channels = await channelsFor(config);
-    const addonName = config.name ?? DEFAULT_NAME;
 
     const channel = channels.find((ch) => ch.id === id);
     if (channel) {
       cached(c, 60);
-      return c.json({ streams: channelStreams(channel, addonName, config.xtreamHls) });
+      return c.json({ streams: channelStreams(channel, streamOptions(c, config)) });
     }
 
-    // A programme id (`{channelId}:{startEpoch}`): without catch-up, only a
-    // programme that is airing now or within the next day plays, as the live channel.
+    // A programme id (`{channelId}:{startEpoch}`): without catch-up, a programme
+    // within a day of now plays as the live channel.
     const programme = id.match(/^(.*):(\d{9,11})$/);
     const parent = programme && channels.find((ch) => ch.id === programme[1]);
     if (parent) {
       const start = Number(programme[2]) * 1000;
       if (start <= Date.now() + DAY && start + DAY >= Date.now()) {
         cached(c, 60);
-        return c.json({ streams: channelStreams(parent, addonName, config.xtreamHls) });
+        return c.json({ streams: channelStreams(parent, streamOptions(c, config)) });
       }
     }
     return c.json({ streams: [] });
+  });
+
+  // Relays a stream. Playlists are rewritten so every segment also comes through
+  // here; segments and plain streams are piped through unchanged.
+  app.get('/:config/proxy/:token/:file', async (c) => {
+    const config = decodeConfig(c.req.param('config'), secret);
+    if (!secret || !config.proxyStreams) return c.json({ error: 'Stream proxy is off' }, 403);
+    const target = unsealTarget(c.req.param('token'), secret);
+    if (!target) return c.json({ error: 'Invalid stream token' }, 400);
+
+    const headers = new Headers({ 'user-agent': 'Mozilla/5.0' });
+    for (const [name, value] of Object.entries(target.headers)) headers.set(name, value);
+    const range = c.req.header('range');
+    if (range) headers.set('range', range);
+    let upstream: Response;
+    try {
+      upstream = await fetch(target.url, { headers, redirect: 'follow', signal: c.req.raw.signal });
+    } catch (error) {
+      return c.json({ error: `Could not reach the stream: ${(error as Error).message}` }, 502);
+    }
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      return c.json({ error: `Stream answered HTTP ${upstream.status}` }, 502);
+    }
+
+    const finalUrl = upstream.url || target.url;
+    if (isPlaylist(finalUrl, upstream.headers.get('content-type'))) {
+      const base = baseUrlFor(c, options.baseUrl);
+      const configSegment = c.req.param('config');
+      const text = rewritePlaylist(
+        await upstream.text(),
+        finalUrl,
+        (url) => `${base}/${configSegment}/proxy/${sealTarget({ url, headers: target.headers }, secret)}/${proxyFileName(url)}`,
+      );
+      return new Response(text, {
+        headers: {
+          'content-type': 'application/vnd.apple.mpegurl',
+          'cache-control': 'no-store',
+          'access-control-allow-origin': '*',
+        },
+      });
+    }
+
+    const out = new Headers({ 'access-control-allow-origin': '*', 'cache-control': 'no-store' });
+    // fetch() un-gzips bodies, so a compressed Content-Length would be wrong.
+    const names = ['content-type', 'content-range', 'accept-ranges'];
+    if (!upstream.headers.get('content-encoding')) names.push('content-length');
+    for (const name of names) {
+      const value = upstream.headers.get(name);
+      if (value) out.set(name, value);
+    }
+    return new Response(upstream.body, { status: upstream.status, headers: out });
   });
 
   app.get('/:config/debug', async (c) => {

@@ -47,6 +47,9 @@ ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, 
   <label><input type="checkbox" name="xtreamHls" checked> Offer HLS (.m3u8) streams first for Xtream playlists
     <small>Most providers serve both. HLS plays on more devices; the original .ts stream stays as a fallback.</small>
   </label>
+  <label><input type="checkbox" name="proxyStreams"${encrypted ? '' : ' disabled'}> Relay streams through this server
+    <small>Needed for browser players such as the AIOStreams web client: adds the headers browsers require and hides your provider login from clients. Serve this addon over https for it to work in browsers.${encrypted ? '' : ' Needs SECRET_KEY on the server.'}</small>
+  </label>
   <label><input type="checkbox" name="showSeparators"> Show separator rows and info channels</label>
   <label>Addon name (optional)
     <input type="text" name="name" maxlength="60" placeholder="Live TV (M3U + EPG)">
@@ -65,6 +68,7 @@ document.getElementById('form').addEventListener('submit', async (event) => {
     groups: lines(form.get('groups') || ''),
     showSeparators: form.get('showSeparators') === 'on',
     xtreamHls: form.get('xtreamHls') === 'on',
+    proxyStreams: form.get('proxyStreams') === 'on',
     timeShift: Number(form.get('timeShift') || 0),
     overrides: Object.fromEntries(
       lines(form.get('overrides') || '')

@@ -9,6 +9,11 @@ export const UserConfigSchema = z.object({
   epgUrls: z.array(z.url({ protocol: /^https?$/ })).max(5).default([]),
   /** Only list channels whose `group-title` is in this list. Empty means all groups. */
   groups: z.array(z.string().min(1)).default([]),
+  /**
+   * Relay streams through this server: adds CORS headers so browser players
+   * work, and keeps provider logins out of the URLs clients see. Needs SECRET_KEY.
+   */
+  proxyStreams: z.boolean().default(false),
   /** Show separator rows (such as `### LOCAL NETWORKS ###`) and info channels. */
   showSeparators: z.boolean().default(false),
   /** For Xtream-style `/live/user/pass/id.ts` URLs, also offer the provider's HLS (.m3u8) version, first. */
@@ -80,4 +85,25 @@ export function decodeConfig(segment: string, secret?: string): UserConfig {
   const result = UserConfigSchema.safeParse(data);
   if (!result.success) throw new ConfigError(`Invalid config: ${z.prettifyError(result.error)}`);
   return result.data;
+}
+
+/** Encrypts a short string (such as an upstream stream URL) into a URL-safe token. */
+export function seal(text: string, secret: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', keyFrom(secret), iv);
+  const body = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url');
+}
+
+/** Reverses seal(). Returns undefined for any token this server did not make. */
+export function unseal(token: string, secret: string): string | undefined {
+  const raw = Buffer.from(token, 'base64url');
+  if (raw.length < 29) return undefined;
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', keyFrom(secret), raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
+  } catch {
+    return undefined;
+  }
 }
