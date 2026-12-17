@@ -173,6 +173,15 @@ export function createApp(options: AppOptions): Hono {
   const app = new Hono();
 
   app.use('*', cors({ origin: '*' }));
+  // Name the charset: without it some browsers and viewers read UTF-8 JSON as
+  // Windows-1252 and show emoji group names as mojibake.
+  app.use('*', async (c, next) => {
+    await next();
+    const type = c.res.headers.get('content-type');
+    if (type?.startsWith('application/json') && !/charset=/i.test(type)) {
+      c.res.headers.set('content-type', 'application/json; charset=utf-8');
+    }
+  });
 
   app.onError((error, c) => {
     if (error instanceof ConfigError) return c.json({ error: error.message }, 400);

@@ -138,6 +138,13 @@ describe('routes', () => {
     expect(body.manifestUrl).toMatch(/^https:\/\/tv\.example\/e\.[\w-]+\/manifest\.json$/);
   });
 
+  it('declares UTF-8 on JSON responses', async () => {
+    const { app, cfg } = setup();
+    const response = await app.request(`/${cfg}/manifest.json`);
+    expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    expect(await response.text()).toContain('🇺🇸 TV Guide (USA)');
+  });
+
   it('sends CORS headers', async () => {
     const { app, cfg } = setup();
     const response = await app.request(`/${cfg}/manifest.json`, { headers: { origin: 'https://web.stremio.com' } });
