@@ -178,6 +178,14 @@ export function createApp(options: AppOptions): Hono {
   const matchCache = new MatchCache();
   const app = new Hono();
 
+  // Lets browser pages on public sites (such as a hosted AIOStreams) call an
+  // addon on the local network, under Chrome's Private Network Access rules.
+  app.use('*', async (c, next) => {
+    await next();
+    if (c.req.header('access-control-request-private-network') === 'true') {
+      c.res.headers.set('Access-Control-Allow-Private-Network', 'true');
+    }
+  });
   app.use('*', cors({ origin: '*' }));
   // Name the charset: without it some browsers and viewers read UTF-8 JSON as
   // Windows-1252 and show emoji group names as mojibake.
