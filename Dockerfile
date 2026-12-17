@@ -1,4 +1,6 @@
-FROM node:22-alpine AS build
+# Compile on the build machine's own architecture; the output and production
+# dependencies are plain JavaScript, so they run on any target architecture.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci
