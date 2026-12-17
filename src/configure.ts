@@ -44,6 +44,9 @@ ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, 
     <small>Added to every guide time, for guides in the wrong time zone.</small>
     <input type="text" name="timeShift" inputmode="decimal" placeholder="0">
   </label>
+  <label><input type="checkbox" name="xtreamHls" checked> Offer HLS (.m3u8) streams first for Xtream playlists
+    <small>Most providers serve both. HLS plays on more devices; the original .ts stream stays as a fallback.</small>
+  </label>
   <label><input type="checkbox" name="showSeparators"> Show separator rows and info channels</label>
   <label>Addon name (optional)
     <input type="text" name="name" maxlength="60" placeholder="Live TV (M3U + EPG)">
@@ -61,6 +64,7 @@ document.getElementById('form').addEventListener('submit', async (event) => {
     epgUrls: lines(form.get('epgUrls') || ''),
     groups: lines(form.get('groups') || ''),
     showSeparators: form.get('showSeparators') === 'on',
+    xtreamHls: form.get('xtreamHls') === 'on',
     timeShift: Number(form.get('timeShift') || 0),
     overrides: Object.fromEntries(
       lines(form.get('overrides') || '')

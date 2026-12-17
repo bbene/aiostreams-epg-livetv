@@ -11,6 +11,8 @@ export const UserConfigSchema = z.object({
   groups: z.array(z.string().min(1)).default([]),
   /** Show separator rows (such as `### LOCAL NETWORKS ###`) and info channels. */
   showSeparators: z.boolean().default(false),
+  /** For Xtream-style `/live/user/pass/id.ts` URLs, also offer the provider's HLS (.m3u8) version, first. */
+  xtreamHls: z.boolean().default(true),
   /** Hours added to every guide time. */
   timeShift: z.number().min(-24).max(24).default(0),
   /** Manual matches from an M3U channel name to an XMLTV channel id. */

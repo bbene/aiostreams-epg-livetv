@@ -13,6 +13,7 @@ describe('config', () => {
       epgUrls: [],
       groups: [],
       showSeparators: false,
+      xtreamHls: true,
       timeShift: 0,
       overrides: {},
       name: 'My TV',

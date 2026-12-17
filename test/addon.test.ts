@@ -95,16 +95,26 @@ describe('routes', () => {
     expect(meta.body.meta.name).toBe('NBC [Chicago] 1080p');
 
     const { body } = await json(await app.request(`/${cfg}/stream/tv/epgx:3170146.json`));
-    expect(body.streams).toHaveLength(2);
-    expect(body.streams[0]).toMatchObject({
-      url: 'http://provider.example/live/USER/PASS/1820277.ts',
-      name: 'Test TV',
-      description: 'NBC [Chicago] 1080p',
-      behaviorHints: { notWebReady: true },
-    });
-    expect(body.streams[1].behaviorHints.proxyHeaders).toEqual({
+    expect(body.streams.map((s: any) => s.url)).toEqual([
+      'http://provider.example/live/USER/PASS/1820277.m3u8',
+      'http://provider.example/live/USER/PASS/1820277.ts',
+      'http://provider.example/live/USER/PASS/1820278.m3u8',
+    ]);
+    expect(body.streams[0]).toMatchObject({ name: 'Test TV', description: 'NBC [Chicago] 1080p\nHLS' });
+    expect(body.streams[0].behaviorHints.notWebReady).toBeUndefined();
+    expect(body.streams[1]).toMatchObject({ description: 'NBC [Chicago] 1080p\nTS', behaviorHints: { notWebReady: true } });
+    expect(body.streams[2].behaviorHints.proxyHeaders).toEqual({
       request: { 'User-Agent': 'TestAgent/1.0', Referer: 'https://ref.example/' },
     });
+  });
+
+  it('serves only the original URLs when HLS variants are off', async () => {
+    const { app, cfg } = setup({ xtreamHls: false });
+    const { body } = await json(await app.request(`/${cfg}/stream/tv/epgx:3170146.json`));
+    expect(body.streams.map((s: any) => s.url)).toEqual([
+      'http://provider.example/live/USER/PASS/1820277.ts',
+      'http://provider.example/live/USER/PASS/1820278.m3u8',
+    ]);
   });
 
   it('returns no streams for unknown channels', async () => {

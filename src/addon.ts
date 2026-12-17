@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
-import { buildChannels, channelGroups, ID_PREFIX, type Channel } from './channels.js';
+import { buildChannels, channelGroups, ID_PREFIX, type Channel, type ChannelSource } from './channels.js';
 import { ConfigError, decodeConfig, encodeConfig, UserConfigSchema, type UserConfig } from './config.js';
 import { configurePage } from './configure.js';
 import { debugPage } from './debug.js';
@@ -88,14 +88,31 @@ function programmeVideo(channel: Channel, p: Programme, shiftMs: number) {
   };
 }
 
-function channelStreams(channel: Channel, addonName: string) {
-  return channel.sources.map((source) => {
-    const hls = /\.m3u8(\?|$)/i.test(source.url);
+const XTREAM_TS = /^(https?:\/\/[^/]+\/live\/[^/]+\/[^/]+\/[^/.]+)\.ts$/i;
+
+/** The HLS version of an Xtream live URL, which most providers serve alongside .ts. */
+export function xtreamHlsUrl(url: string): string | undefined {
+  const match = url.match(XTREAM_TS);
+  return match ? `${match[1]}.m3u8` : undefined;
+}
+
+function channelStreams(channel: Channel, addonName: string, xtreamHls: boolean) {
+  const variants = channel.sources.flatMap((source): { source: ChannelSource; url: string; format?: string }[] => {
+    const hls = xtreamHls ? xtreamHlsUrl(source.url) : undefined;
+    return hls
+      ? [
+          { source, url: hls, format: 'HLS' },
+          { source, url: source.url, format: 'TS' },
+        ]
+      : [{ source, url: source.url, format: undefined }];
+  });
+  return variants.map(({ source, url, format }) => {
+    const hls = /\.m3u8(\?|$)/i.test(url);
     const hasHeaders = Object.keys(source.headers).length > 0;
     return {
-      url: source.url,
+      url,
       name: addonName,
-      description: source.title,
+      description: format ? `${source.title}\n${format}` : source.title,
       behaviorHints: {
         notWebReady: !hls || hasHeaders ? true : undefined,
         proxyHeaders: hasHeaders ? { request: source.headers } : undefined,
@@ -316,7 +333,7 @@ export function createApp(options: AppOptions): Hono {
     const channel = channels.find((ch) => ch.id === id);
     if (channel) {
       cached(c, 60);
-      return c.json({ streams: channelStreams(channel, addonName) });
+      return c.json({ streams: channelStreams(channel, addonName, config.xtreamHls) });
     }
 
     // A programme id (`{channelId}:{startEpoch}`): without catch-up, only a
@@ -327,7 +344,7 @@ export function createApp(options: AppOptions): Hono {
       const start = Number(programme[2]) * 1000;
       if (start <= Date.now() + DAY && start + DAY >= Date.now()) {
         cached(c, 60);
-        return c.json({ streams: channelStreams(parent, addonName) });
+        return c.json({ streams: channelStreams(parent, addonName, config.xtreamHls) });
       }
     }
     return c.json({ streams: [] });
