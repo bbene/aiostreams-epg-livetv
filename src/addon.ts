@@ -15,7 +15,7 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.6.0';
+export const ADDON_VERSION = '0.7.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -357,11 +357,31 @@ export function createApp(options: AppOptions): Hono {
     }),
   );
   app.get('/configure', (c) => c.html(configurePage({ encrypted: Boolean(secret) })));
-  app.get('/:config/configure', (c) => c.redirect('/configure'));
+  app.get('/:config/configure', (c) => {
+    const segment = c.req.param('config');
+    try {
+      const config = decodeConfig(segment, secret);
+      return c.html(configurePage({ encrypted: Boolean(secret), existing: { segment, config } }));
+    } catch {
+      return c.redirect('/configure');
+    }
+  });
   app.get('/manifest.json', (c) => c.json(buildManifest(undefined, [])));
 
   app.post('/api/config', async (c) => {
-    const body = await c.req.json().catch(() => null);
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    // Editing: keep the previous playlist URL when none was entered.
+    if (body && typeof body.previous === 'string') {
+      const previous = body.previous;
+      delete body.previous;
+      if (!body.m3uUrl) {
+        try {
+          body.m3uUrl = decodeConfig(previous, secret).m3uUrl;
+        } catch {
+          return c.json({ error: ['The config being edited could not be read. Enter the playlist URL.'] }, 400);
+        }
+      }
+    }
     const result = UserConfigSchema.safeParse(body);
     if (!result.success) return c.json({ error: result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`) }, 400);
     const segment = encodeConfig(result.data, secret);

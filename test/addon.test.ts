@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp, normalizeBaseUrl, parseExtra } from '../src/addon.js';
-import { encodeConfig } from '../src/config.js';
+import { decodeConfig, encodeConfig } from '../src/config.js';
 import type { Fetcher } from '../src/fetcher.js';
 import { GuideStore } from '../src/guide.js';
 import { PlaylistStore } from '../src/store.js';
@@ -146,6 +146,31 @@ describe('routes', () => {
     });
     const { body } = await json(response);
     expect(body.manifestUrl).toMatch(/^https:\/\/tv\.example\/e\.[\w-]+\/manifest\.json$/);
+  });
+
+  it('opens the reconfigure link prefilled, without the playlist URL', async () => {
+    const { app, cfg } = setup({ groups: ['🇬🇧 Sports'], overrides: { 'NBC </script>': 'nbc.us' }, proxyStreams: true });
+    const response = await app.request(`/${cfg}/configure`);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('Save changes');
+    expect(html).toContain(`"previous":"${cfg}"`);
+    expect(html).toContain('🇬🇧 Sports');
+    expect(html).not.toContain('example.com/list.m3u');
+    expect(html).not.toContain('NBC </script>');
+    expect((await app.request('/garbage/configure')).headers.get('location')).toBe('/configure');
+  });
+
+  it('keeps the playlist URL when an edit leaves it empty', async () => {
+    const { app, cfg } = setup();
+    const save = (body: object) =>
+      app.request('/api/config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const { body } = await json(await save({ previous: cfg, groups: ['News'], name: 'Edited' }));
+    const segment = body.manifestUrl.split('/').at(-2);
+    expect(decodeConfig(segment, SECRET)).toMatchObject({ m3uUrl: 'https://example.com/list.m3u', groups: ['News'], name: 'Edited' });
+    const changed = await json(await save({ previous: cfg, m3uUrl: 'https://example.com/other.m3u' }));
+    expect(decodeConfig(changed.body.manifestUrl.split('/').at(-2), SECRET).m3uUrl).toBe('https://example.com/other.m3u');
+    expect((await save({ previous: 'garbage' })).status).toBe(400);
   });
 
   it('declares UTF-8 on JSON responses', async () => {

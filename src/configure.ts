@@ -1,5 +1,25 @@
-/** The /configure page: a form that turns settings into a manifest URL. */
-export function configurePage({ encrypted }: { encrypted: boolean }): string {
+import type { UserConfig } from './config.js';
+
+export interface ExistingConfig {
+  /** The config path segment being edited. */
+  segment: string;
+  config: UserConfig;
+}
+
+/** JSON that is safe inside a <script> element. */
+function scriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * The /configure page: a form that turns settings into a manifest URL. With an
+ * existing config the form starts from its settings. The playlist URL is not
+ * shown, because it usually holds the provider login; left empty, it is kept.
+ */
+export function configurePage({ encrypted, existing }: { encrypted: boolean; existing?: ExistingConfig }): string {
+  const prefill = existing
+    ? { previous: existing.segment, ...existing.config, m3uUrl: undefined }
+    : undefined;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -21,12 +41,16 @@ export function configurePage({ encrypted }: { encrypted: boolean }): string {
 </head>
 <body>
 <h1>Live TV (M3U + EPG)</h1>
-<p>Add your own playlist and guide, such as the links from EPGenius, then install the addon in AIOStreams.</p>
+${
+  existing
+    ? '<p>Editing your addon. Saving makes a new addon URL: replace the old one in AIOStreams with it.</p>'
+    : '<p>Add your own playlist and guide, such as the links from EPGenius, then install the addon in AIOStreams.</p>'
+}
 ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, so your playlist URL is stored readable in the addon URL. Set one before sharing the URL.</p>'}
 <form id="form">
   <label>M3U playlist URL
-    <small>Google Drive share links work.</small>
-    <input type="url" name="m3uUrl" required placeholder="https://...">
+    <small>${existing ? 'Hidden because it holds your provider login. Leave empty to keep your current playlist.' : 'Google Drive share links work.'}</small>
+    <input type="url" name="m3uUrl"${existing ? ' placeholder="Keep current playlist"' : ' required placeholder="https://..."'}>
   </label>
   <label>XMLTV guide URLs (optional)
     <small>One per line. Leave empty to use the guide named in the playlist.</small>
@@ -54,16 +78,29 @@ ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, 
   <label>Addon name (optional)
     <input type="text" name="name" maxlength="60" placeholder="Live TV (M3U + EPG)">
   </label>
-  <button type="submit">Create addon URL</button>
+  <button type="submit">${existing ? 'Save changes' : 'Create addon URL'}</button>
 </form>
 <div id="result"></div>
 <script>
+const prefill = ${scriptJson(prefill ?? null)};
+const formEl = document.getElementById('form');
+if (prefill) {
+  const set = (name, value) => { formEl.elements[name].value = value; };
+  set('epgUrls', (prefill.epgUrls || []).join('\\n'));
+  set('groups', (prefill.groups || []).join('\\n'));
+  set('overrides', Object.entries(prefill.overrides || {}).map(([k, v]) => k + ' = ' + v).join('\\n'));
+  set('timeShift', prefill.timeShift ? String(prefill.timeShift) : '');
+  set('name', prefill.name || '');
+  formEl.elements.xtreamHls.checked = prefill.xtreamHls !== false;
+  if (!formEl.elements.proxyStreams.disabled) formEl.elements.proxyStreams.checked = Boolean(prefill.proxyStreams);
+  formEl.elements.showSeparators.checked = Boolean(prefill.showSeparators);
+}
 const lines = (text) => text.split('\\n').map((s) => s.trim()).filter(Boolean);
 document.getElementById('form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = new FormData(event.target);
   const body = {
-    m3uUrl: form.get('m3uUrl'),
+    m3uUrl: (form.get('m3uUrl') || '').trim() || undefined,
     epgUrls: lines(form.get('epgUrls') || ''),
     groups: lines(form.get('groups') || ''),
     showSeparators: form.get('showSeparators') === 'on',
@@ -79,6 +116,7 @@ document.getElementById('form').addEventListener('submit', async (event) => {
   };
   const name = (form.get('name') || '').trim();
   if (name) body.name = name;
+  if (prefill) body.previous = prefill.previous;
   const result = document.getElementById('result');
   result.textContent = 'Working...';
   const response = await fetch('/api/config', {
@@ -96,7 +134,9 @@ document.getElementById('form').addEventListener('submit', async (event) => {
     return;
   }
   const p = document.createElement('p');
-  p.textContent = 'Paste this manifest URL into AIOStreams as a custom addon:';
+  p.textContent = prefill
+    ? 'Your new manifest URL. In AIOStreams, replace the old custom addon URL with it:'
+    : 'Paste this manifest URL into AIOStreams as a custom addon:';
   const code = document.createElement('code');
   code.textContent = data.manifestUrl;
   const stremio = document.createElement('a');
