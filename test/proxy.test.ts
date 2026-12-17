@@ -245,6 +245,9 @@ describe('proxy route', () => {
     const description = ((await (await app.request(`/${cfg}/stream/tv/epgx:_watching.json`)).json()) as any).streams[0]
       .description;
     expect(description).toContain('Eight');
+    const status = (await (await app.request(`/${cfg}/watching`)).json()) as any;
+    expect(status).toMatchObject({ relay: true, watchingNowShouldShow: 'Eight', watchingNowIsOn: { source: 'Eight' } });
+    expect(status.channels.map((ch: any) => ch.channel).sort()).toEqual(['Eight', 'Seven']);
   });
 
   it('serves an endless slate playlist and its segment', async () => {

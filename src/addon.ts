@@ -15,7 +15,7 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.7.1';
+export const ADDON_VERSION = '0.7.2';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -513,6 +513,7 @@ export function createApp(options: AppOptions): Hono {
     const channel = channels.find((ch) => ch.id === id);
     if (channel) {
       tunedAt.set(watchKey(config, channel.id), Date.now());
+      log(`Streams requested for ${channel.name}`);
       c.header('Cache-Control', 'no-store');
       return c.json({ streams: channelStreams(channel, streamOptions(c, config)) });
     }
@@ -545,7 +546,13 @@ export function createApp(options: AppOptions): Hono {
     if (target.channel) {
       const key = watchKey(config, target.channel);
       const idle = (openStreams.get(key) ?? 0) === 0 && Date.now() - (lastSeen.get(key) ?? 0) > STARTED_GAP_MS;
-      if (idle) tunedAt.set(key, Math.max(tunedAt.get(key) ?? 0, Date.now()));
+      if (idle) {
+        tunedAt.set(key, Math.max(tunedAt.get(key) ?? 0, Date.now()));
+        const channelId = target.channel;
+        void channelsFor(config)
+          .then((all) => log(`Relay: a TV started ${all.find((ch) => ch.id === channelId)?.name ?? channelId}`))
+          .catch(() => {});
+      }
       lastSeen.set(key, Date.now());
       if (target.kind === 'stream') {
         openStreams.set(key, (openStreams.get(key) ?? 0) + 1);
@@ -641,7 +648,11 @@ export function createApp(options: AppOptions): Hono {
       segments = [n - 2, n - 1, n].map((i) => ({ uri: `slate:${i}`, duration: SLATE_SECONDS }));
     }
 
+    const previousSource = session.source;
     session.update(sourceId, segments);
+    if (previousSource !== sourceId) {
+      log(`Watching now: ${previousSource ? 'switched' : 'started'} on ${sourceId === 'slate' ? 'the nothing-playing screen' : (followed?.name ?? sourceId)}`);
+    }
     followHeaders.set(`${config.m3uUrl}\n${sourceId}`, headers);
     const text = session.render((segment) => {
       if (segment.source === 'slate') return `${base}/slate/segment.ts?n=${segment.uri.slice('slate:'.length)}`;
@@ -663,6 +674,37 @@ export function createApp(options: AppOptions): Hono {
         'cache-control': 'no-store',
         'access-control-allow-origin': '*',
       },
+    });
+  });
+
+  // What the addon thinks each TV is doing, for checking Watching now.
+  app.get('/:config/watching', async (c) => {
+    const config = decodeConfig(c.req.param('config'), secret);
+    const channels = await channelsFor(config);
+    const now = Date.now();
+    const ago = (at: number | undefined) => (at ? `${Math.round((now - at) / 1000)}s ago` : 'never');
+    const active = channels
+      .filter((ch) => tunedAt.has(watchKey(config, ch.id)) || lastSeen.has(watchKey(config, ch.id)))
+      .map((ch) => {
+        const key = watchKey(config, ch.id);
+        return {
+          channel: ch.name,
+          tunedIn: ago(tunedAt.get(key)),
+          lastRequest: ago(lastSeen.get(key)),
+          openTsStreams: openStreams.get(key) ?? 0,
+        };
+      })
+      .sort((a, b) => a.tunedIn.localeCompare(b.tunedIn, undefined, { numeric: true }));
+    const session = followSessions.get(config.m3uUrl);
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      version: ADDON_VERSION,
+      relay: relayOn(config),
+      watchingNowShouldShow: primaryChannel(config, channels)?.name ?? 'nothing (slate)',
+      watchingNowIsOn: session
+        ? { source: channels.find((ch) => ch.id === session.source)?.name ?? session.source, lastPolled: ago(session.polledAt) }
+        : 'not opened yet',
+      channels: active,
     });
   });
 
