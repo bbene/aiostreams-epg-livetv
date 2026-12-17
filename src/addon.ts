@@ -15,7 +15,7 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.7.0';
+export const ADDON_VERSION = '0.7.1';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -24,6 +24,8 @@ export const WATCHING_ID = `${ID_PREFIX}_watching`;
 const WATCHING_NAME = '▶ Watching now';
 /** A channel counts as watched for this long after its last relayed request. */
 const WATCHING_WINDOW_MS = 30_000;
+/** A channel with no relay requests for this long has stopped; its next request means a TV tuned in. */
+const STARTED_GAP_MS = 15_000;
 /** Length of the "nothing is playing" slate segment, in seconds. */
 const SLATE_SECONDS = 10;
 const SLATE_SEGMENT = readFileSync(new URL('../assets/nothing-playing.ts', import.meta.url));
@@ -248,7 +250,12 @@ export function createApp(options: AppOptions): Hono {
   const lastSeen = new Map<string, number>();
   const openStreams = new Map<string, number>();
   const watchKey = (config: UserConfig, channelId: string) => `${config.m3uUrl}\n${channelId}`;
-  /** When a TV last asked for a channel's streams, which is when it tuned in. */
+  /**
+   * When a TV tuned to a channel: when it asked for the channel's streams, or
+   * when the relay saw the channel start after a pause. The second matters
+   * because AIOStreams reuses resolved streams for a few minutes, so a quick
+   * channel change may never ask this addon for streams.
+   */
   const tunedAt = new Map<string, number>();
   const relayOn = (config: UserConfig) => config.proxyStreams && Boolean(secret);
   /**
@@ -537,6 +544,8 @@ export function createApp(options: AppOptions): Hono {
     let streamDone: (() => void) | undefined;
     if (target.channel) {
       const key = watchKey(config, target.channel);
+      const idle = (openStreams.get(key) ?? 0) === 0 && Date.now() - (lastSeen.get(key) ?? 0) > STARTED_GAP_MS;
+      if (idle) tunedAt.set(key, Math.max(tunedAt.get(key) ?? 0, Date.now()));
       lastSeen.set(key, Date.now());
       if (target.kind === 'stream') {
         openStreams.set(key, (openStreams.get(key) ?? 0) + 1);
@@ -599,16 +608,20 @@ export function createApp(options: AppOptions): Hono {
     const configSegment = c.req.param('config');
 
     let session = followSessions.get(config.m3uUrl);
-    if (!session) {
+    if (!session || Date.now() - session.polledAt > WATCHING_WINDOW_MS) {
+      // Nobody has watched it for a while: start fresh rather than resume an old channel.
       session = new FollowSession();
       followSessions.set(config.m3uUrl, session);
     }
+    session.polledAt = Date.now();
+    // When the other TV stops, keep showing its last channel rather than the slate.
+    const followed = primary ?? channels.find((ch) => ch.id === session.source);
 
     let sourceId = 'slate';
     let segments: SourceSegment[] | undefined;
     let headers: Record<string, string> = {};
-    const source = primary?.sources.find((src) => xtreamHlsUrl(src.url) || isPlaylistUrl(src.url));
-    if (primary && source) {
+    const source = followed?.sources.find((src) => xtreamHlsUrl(src.url) || isPlaylistUrl(src.url));
+    if (followed && source) {
       headers = source.headers;
       const url = (config.xtreamHls && xtreamHlsUrl(source.url)) || (isPlaylistUrl(source.url) ? source.url : xtreamHlsUrl(source.url)!);
       try {
@@ -616,9 +629,9 @@ export function createApp(options: AppOptions): Hono {
         const variant = firstVariant(playlist.text, playlist.url);
         if (variant) playlist = await relay.playlist({ url: variant, headers });
         segments = mediaSegments(playlist.text, playlist.url);
-        sourceId = primary.id;
+        sourceId = followed.id;
       } catch (error) {
-        log(`Watching now could not load ${primary.name}: ${(error as Error).message}`);
+        log(`Watching now could not load ${followed.name}: ${(error as Error).message}`);
       }
     }
     if (!segments || segments.length === 0) {
@@ -636,8 +649,9 @@ export function createApp(options: AppOptions): Hono {
         {
           url: segment.uri,
           headers: followHeaders.get(`${config.m3uUrl}\n${segment.source}`) ?? {},
+          // No channel: Watching now's own requests must not keep a channel
+          // counted as playing, or it could never move off it.
           kind: 'segment',
-          channel: segment.source,
         },
         secret,
       );

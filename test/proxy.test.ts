@@ -221,6 +221,32 @@ describe('proxy route', () => {
     expect(description).toContain('Eight');
   });
 
+  it('follows a channel change even when the player reuses a stream it resolved earlier', async () => {
+    const { app, cfg } = setup(true, true, true);
+    const pause = () => new Promise((r) => setTimeout(r, 5));
+    const resolve = async (id: string) =>
+      ((await (await app.request(`/${cfg}/stream/tv/epgx:${id}.json`)).json()) as any).streams[0].url as string;
+    const follow = async () => (await app.request(`/${cfg}/follow/index.m3u8`)).text();
+
+    // AIOStreams resolved channel 8 a minute ago and reuses that URL later.
+    const eight = await resolve('8');
+    await pause();
+    await (await app.request(local(await resolve('7')))).text();
+    const onSeven = await follow();
+    // Watching now's own segment fetches don't keep channel 7 counted as playing.
+    await app.request(local(onSeven.trim().split('\n').at(-1)!));
+    await pause();
+
+    // The first TV changes to 8 without asking the addon for streams again.
+    await (await app.request(local(eight))).text();
+    const onEight = await follow();
+    expect(onEight).toContain('#EXT-X-DISCONTINUITY\n');
+    expect(onEight).toMatch(/#EXTINF:6\.000,\n[^\n]+\n$/);
+    const description = ((await (await app.request(`/${cfg}/stream/tv/epgx:_watching.json`)).json()) as any).streams[0]
+      .description;
+    expect(description).toContain('Eight');
+  });
+
   it('serves an endless slate playlist and its segment', async () => {
     const { app } = setup(true);
     const playlist = await (await app.request('/slate/index.m3u8')).text();

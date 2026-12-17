@@ -74,6 +74,8 @@ export class FollowSession {
   private seen = new Set<string>();
   private readonly windowSize: number;
   private readonly joinSegments: number;
+  /** When a player last asked for the playlist. */
+  polledAt = 0;
 
   constructor(options: FollowOptions = {}) {
     this.windowSize = options.windowSize ?? 8;
