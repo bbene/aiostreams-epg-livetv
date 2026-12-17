@@ -13,5 +13,5 @@ services:
       SECRET_KEY: change-me
       MAX_SOURCE_MB: 300
     volumes:
-      # Cache for downloaded guides (used from milestone 2).
+      # Imported guides, kept across restarts.
       - ./data:/data

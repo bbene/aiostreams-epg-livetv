@@ -21,4 +21,4 @@ VOLUME /data
 USER node
 EXPOSE 7000
 HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${PORT}/health || exit 1
-CMD ["node", "dist/server.js"]
+CMD ["node", "--disable-warning=ExperimentalWarning", "dist/server.js"]

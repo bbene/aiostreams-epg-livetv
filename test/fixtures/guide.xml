@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="test">
+<channel id="wbredt.us"><display-name>NBC 28 WBRE Wilkes Barre</display-name><display-name>NBC [Scranton] 1080p</display-name><icon src="https://example.com/guide-wbre.png" /></channel>
+<channel lang="en" id="WMAQDT.US"><display-name>NBC 5 Chicago</display-name></channel>
+<channel id="sky.main.uk"><display-name>Sky Sports Main Event</display-name><icon src="https://example.com/sky.png" /></channel>
+<channel id="unused.channel"><display-name>Nobody Watches This</display-name></channel>
+<programme channel="wbredt.us" start="20261216233000 +0000" stop="20261217003000 +0000"><title>Late Show</title></programme>
+<programme start="20261217003000 +0000" stop="20261217010000 +0000" channel="wbredt.us"><title lang="en">Jeopardy!</title><sub-title>Tournament</sub-title><desc>Quiz night.</desc><category>Game Show</category><category>Game Show</category><icon src="https://example.com/jeopardy.jpg"/><episode-num system="xmltv_ns">40.11.</episode-num><new /></programme>
+<programme channel="wbredt.us" start="20261217013000 +0100"><title>Shrek the Halls</title><desc><![CDATA[Holiday & fun]]></desc><credits><director>Gary Trousdale</director><actor role="Shrek">Mike Myers</actor><actor>Eddie Murphy</actor></credits><episode-num system="onscreen">S02E05</episode-num></programme>
+<programme channel="wbredt.us" start="20261217020000 +0000" stop="20261217030000 +0000"><title>News</title><live/></programme>
+<programme channel="wbredt.us" start="20261218000000 +0000" stop="20261218010000 +0000"><title>Tomorrow</title></programme>
+<programme channel="WMAQDT.US" start="20261217000000 -0600" stop="20261217010000 -0600"><title>Chicago Tonight</title></programme>
+<programme channel="sky.main.uk" start="20261217120000 +0000" stop="20261217140000 +0000"><title>Football</title></programme>
+<programme channel="sky.main.uk" start="20260101000000 +0000" stop="20260101010000 +0000"><title>Too old to keep</title></programme>
+<programme channel="sky.main.uk" start="20261217150000 +0000" stop="20261217160000 +0000"><desc>No title, dropped</desc></programme>
+</tv>

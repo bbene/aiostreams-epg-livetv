@@ -3,17 +3,24 @@ import { cors } from 'hono/cors';
 import { buildChannels, channelGroups, ID_PREFIX, type Channel } from './channels.js';
 import { ConfigError, decodeConfig, encodeConfig, UserConfigSchema, type UserConfig } from './config.js';
 import { configurePage } from './configure.js';
+import { debugPage } from './debug.js';
 import { FetchError } from './fetcher.js';
+import type { Guide, GuideStore, Programme } from './guide.js';
+import { headerGuideUrls, type M3uPlaylist } from './m3u.js';
+import { MatchCache, type GuideMatch } from './matcher.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.1.0';
+export const ADDON_VERSION = '0.2.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 export interface AppOptions {
   store: PlaylistStore;
+  guides: GuideStore;
   /** Encrypts configs when set. */
   secret?: string;
   /** Public base URL, such as https://tv.example.com. Derived from the request when unset. */
@@ -21,32 +28,63 @@ export interface AppOptions {
   log?: (message: string) => void;
 }
 
-interface CatalogExtra {
+export interface CatalogExtra {
   genre?: string;
   skip: number;
+  /** Start of the requested UTC day, in Unix milliseconds. */
+  date?: number;
+  ids?: string[];
 }
 
-/** Parses a Stremio extra segment such as `genre=News&skip=100`. */
+/** Parses a Stremio extra segment such as `genre=News&skip=100&date=2026-11-05`. */
 export function parseExtra(segment: string | undefined): CatalogExtra {
   const params = new URLSearchParams(segment ?? '');
   const skip = Number(params.get('skip') ?? 0);
+  const dateText = params.get('date') ?? '';
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(dateText) ? Date.parse(`${dateText}T00:00:00Z`) : NaN;
+  const ids = (params.get('ids') ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
   return {
     genre: params.get('genre') || undefined,
     skip: Number.isInteger(skip) && skip > 0 ? skip : 0,
+    date: Number.isFinite(date) ? date : undefined,
+    ids: ids.length > 0 ? ids : undefined,
   };
 }
 
-function channelMeta(channel: Channel) {
+function channelMeta(channel: Channel, match?: GuideMatch | null) {
+  const logo = channel.logo ?? match?.channel.icon;
   return {
     id: channel.id,
     type: 'tv',
     name: channel.name,
-    logo: channel.logo,
-    poster: channel.logo,
+    logo,
+    poster: logo,
     posterShape: 'square',
     genres: channel.group ? [channel.group] : undefined,
     channelNumber: channel.number,
     behaviorHints: { isLive: true },
+  };
+}
+
+function programmeVideo(channel: Channel, p: Programme, shiftMs: number) {
+  const start = new Date(p.start + shiftMs).toISOString();
+  const overview = [p.subTitle, p.desc].filter(Boolean).join(': ') || undefined;
+  return {
+    id: `${channel.id}:${Math.floor((p.start + shiftMs) / 1000)}`,
+    title: p.title,
+    released: start,
+    startTime: start,
+    endTime: new Date(p.stop + shiftMs).toISOString(),
+    overview,
+    thumbnail: p.icon,
+    genres: p.categories.length > 0 ? p.categories : undefined,
+    season: p.season,
+    episode: p.episode,
+    cast: p.cast.length > 0 ? p.cast : undefined,
+    directors: p.directors.length > 0 ? p.directors : undefined,
   };
 }
 
@@ -89,6 +127,8 @@ export function buildManifest(config: UserConfig | undefined, genres: string[]) 
             extra: [
               { name: 'genre', options: genres, isRequired: false },
               { name: 'skip', isRequired: false },
+              { name: 'date', isRequired: false },
+              { name: 'ids', isRequired: false },
             ],
           },
         ]
@@ -96,6 +136,7 @@ export function buildManifest(config: UserConfig | undefined, genres: string[]) 
     behaviorHints: {
       configurable: true,
       configurationRequired: !config,
+      epgProvider: config ? true : undefined,
     },
   };
 }
@@ -112,9 +153,23 @@ function cached(c: Context, seconds: number) {
   c.header('Cache-Control', `public, max-age=${seconds}, stale-while-revalidate=${seconds * 4}`);
 }
 
+function stripJson(segment: string): string {
+  return decodeURIComponent(segment.replace(/\.json$/, ''));
+}
+
+export interface Lineup {
+  playlist: M3uPlaylist;
+  channels: Channel[];
+  guideUrls: string[];
+  guides: Guide[];
+  guideErrors: { url: string; error: string }[];
+  matches: Map<string, GuideMatch | null>;
+}
+
 export function createApp(options: AppOptions): Hono {
   const { store, secret } = options;
   const log = options.log ?? (() => {});
+  const matchCache = new MatchCache();
   const app = new Hono();
 
   app.use('*', cors({ origin: '*' }));
@@ -127,6 +182,26 @@ export function createApp(options: AppOptions): Hono {
   });
 
   const channelsFor = async (config: UserConfig) => buildChannels(await store.get(config.m3uUrl), config);
+
+  /** Playlist, channels and guide matches. A guide that fails to load is skipped. */
+  const lineupFor = async (config: UserConfig): Promise<Lineup> => {
+    const playlist = await store.get(config.m3uUrl);
+    const channels = buildChannels(playlist, config);
+    const guideUrls = config.epgUrls.length > 0 ? config.epgUrls : headerGuideUrls(playlist);
+    const results = await Promise.allSettled(guideUrls.map((url) => options.guides.get(url)));
+    const guides: Guide[] = [];
+    const guideErrors: Lineup['guideErrors'] = [];
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') guides.push(result.value);
+      else {
+        const error = (result.reason as Error).message;
+        guideErrors.push({ url: guideUrls[i]!, error });
+        log(`Guide unavailable: ${error}`);
+      }
+    });
+    const matches = matchCache.matches(playlist, channels, guides, config.overrides);
+    return { playlist, channels, guideUrls, guides, guideErrors, matches };
+  };
 
   app.get('/', (c) => c.redirect('/configure'));
   app.get('/health', (c) => c.json({ ok: true }));
@@ -159,11 +234,38 @@ export function createApp(options: AppOptions): Hono {
     const config = decodeConfig(c.req.param('config')!, secret);
     if (c.req.param('type') !== 'tv' || id !== CATALOG_ID) return c.json({ metas: [] }, 404);
     const extra = parseExtra(extraSegment);
-    let channels = await channelsFor(config);
-    if (extra.genre) channels = channels.filter((channel) => channel.group === extra.genre);
-    const page = channels.slice(extra.skip, extra.skip + PAGE_SIZE);
-    cached(c, 300);
-    return c.json({ metas: page.map(channelMeta) });
+
+    if (extra.date === undefined) {
+      let channels = await channelsFor(config);
+      if (extra.genre) channels = channels.filter((channel) => channel.group === extra.genre);
+      cached(c, 300);
+      return c.json({ metas: channels.slice(extra.skip, extra.skip + PAGE_SIZE).map((ch) => channelMeta(ch)) });
+    }
+
+    // Guide request: the same channels and pages as the list, each with that UTC day's programmes.
+    const lineup = await lineupFor(config);
+    let channels = lineup.channels;
+    if (extra.ids) {
+      const wanted = new Set(extra.ids);
+      channels = channels.filter((channel) => wanted.has(channel.id));
+    } else {
+      if (extra.genre) channels = channels.filter((channel) => channel.group === extra.genre);
+      channels = channels.slice(extra.skip, extra.skip + PAGE_SIZE);
+    }
+    const dayStart = extra.date;
+    const dayEnd = dayStart + DAY;
+    const metasDetailed = channels.map((channel) => {
+      const match = lineup.matches.get(channel.id);
+      const shiftMs = (config.timeShift + channel.tvgShift) * HOUR;
+      const videos = match
+        ? match.guide
+            .programmes(match.channel.id, dayStart - shiftMs, dayEnd - shiftMs)
+            .map((p) => programmeVideo(channel, p, shiftMs))
+        : [];
+      return { ...channelMeta(channel, match), videos };
+    });
+    cached(c, 900);
+    return c.json({ metasDetailed });
   };
 
   app.get('/:config/catalog/:type/:file{[^/]+\\.json}', (c) =>
@@ -175,7 +277,7 @@ export function createApp(options: AppOptions): Hono {
 
   app.get('/:config/meta/:type/:id{[^/]+\\.json}', async (c) => {
     const config = decodeConfig(c.req.param('config'), secret);
-    const id = decodeURIComponent(c.req.param('id').replace(/\.json$/, ''));
+    const id = stripJson(c.req.param('id'));
     const channel = (await channelsFor(config)).find((ch) => ch.id === id);
     if (!channel) return c.json({ meta: null }, 404);
     cached(c, 300);
@@ -184,11 +286,35 @@ export function createApp(options: AppOptions): Hono {
 
   app.get('/:config/stream/:type/:id{[^/]+\\.json}', async (c) => {
     const config = decodeConfig(c.req.param('config'), secret);
-    const id = decodeURIComponent(c.req.param('id').replace(/\.json$/, ''));
-    const channel = (await channelsFor(config)).find((ch) => ch.id === id);
-    if (!channel) return c.json({ streams: [] });
-    cached(c, 60);
-    return c.json({ streams: channelStreams(channel, config.name ?? DEFAULT_NAME) });
+    const id = stripJson(c.req.param('id'));
+    const channels = await channelsFor(config);
+    const addonName = config.name ?? DEFAULT_NAME;
+
+    const channel = channels.find((ch) => ch.id === id);
+    if (channel) {
+      cached(c, 60);
+      return c.json({ streams: channelStreams(channel, addonName) });
+    }
+
+    // A programme id (`{channelId}:{startEpoch}`): without catch-up, only a
+    // programme that is airing now or within the next day plays, as the live channel.
+    const programme = id.match(/^(.*):(\d{9,11})$/);
+    const parent = programme && channels.find((ch) => ch.id === programme[1]);
+    if (parent) {
+      const start = Number(programme[2]) * 1000;
+      if (start <= Date.now() + DAY && start + DAY >= Date.now()) {
+        cached(c, 60);
+        return c.json({ streams: channelStreams(parent, addonName) });
+      }
+    }
+    return c.json({ streams: [] });
+  });
+
+  app.get('/:config/debug', async (c) => {
+    const config = decodeConfig(c.req.param('config'), secret);
+    const lineup = await lineupFor(config);
+    c.header('Cache-Control', 'no-store');
+    return c.html(debugPage(lineup));
   });
 
   return app;

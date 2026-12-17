@@ -19,6 +19,8 @@ export interface Channel {
   number?: number;
   /** `tvg-id` of the first entry, used to find the guide. */
   tvgId?: string;
+  /** Hours to shift this channel's guide, from `tvg-shift`. */
+  tvgShift: number;
   /** Alternative streams, in playlist order. */
   sources: ChannelSource[];
 }
@@ -97,6 +99,7 @@ export function buildChannels(playlist: M3uPlaylist, config: Pick<UserConfig, 'g
     usedIds.add(id);
 
     const chno = Number(entry.attrs['tvg-chno']);
+    const shift = Number(entry.attrs['tvg-shift']);
     const tvgId = entry.attrs['tvg-id']?.trim();
     byKey.set(key, {
       id,
@@ -105,6 +108,7 @@ export function buildChannels(playlist: M3uPlaylist, config: Pick<UserConfig, 'g
       group,
       number: Number.isFinite(chno) && chno > 0 ? chno : undefined,
       tvgId: tvgId || undefined,
+      tvgShift: Number.isFinite(shift) ? shift : 0,
       sources: [source],
     });
   }

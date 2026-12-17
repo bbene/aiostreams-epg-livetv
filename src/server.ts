@@ -1,6 +1,7 @@
 import { serve } from '@hono/node-server';
 import { createApp } from './addon.js';
-import { httpFetcher } from './fetcher.js';
+import { httpDownloader, httpFetcher } from './fetcher.js';
+import { GuideStore } from './guide.js';
 import { PlaylistStore } from './store.js';
 
 const port = Number(process.env.PORT ?? 7000);
@@ -17,8 +18,16 @@ const store = new PlaylistStore({
   log,
 });
 
+const guides = new GuideStore({
+  downloader: httpDownloader,
+  cacheDir: process.env.CACHE_DIR ?? './cache',
+  maxBytes: maxSourceMb * 1024 * 1024,
+  log,
+});
+
 const app = createApp({
   store,
+  guides,
   secret: process.env.SECRET_KEY || undefined,
   baseUrl: process.env.BASE_URL || undefined,
   log,

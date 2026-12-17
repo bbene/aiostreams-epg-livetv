@@ -36,6 +36,14 @@ ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, 
     <small>One group-title per line. Leave empty for all groups.</small>
     <textarea name="groups"></textarea>
   </label>
+  <label>Guide overrides (optional)
+    <small>One per line, as <code>channel name = guide channel id</code>. Use the debug page to find channels with no guide.</small>
+    <textarea name="overrides" placeholder="NBC [Chicago] 1080p = wmaqdt.us"></textarea>
+  </label>
+  <label>Time shift in hours (optional)
+    <small>Added to every guide time, for guides in the wrong time zone.</small>
+    <input type="text" name="timeShift" inputmode="decimal" placeholder="0">
+  </label>
   <label><input type="checkbox" name="showSeparators"> Show separator rows and info channels</label>
   <label>Addon name (optional)
     <input type="text" name="name" maxlength="60" placeholder="Live TV (M3U + EPG)">
@@ -53,6 +61,13 @@ document.getElementById('form').addEventListener('submit', async (event) => {
     epgUrls: lines(form.get('epgUrls') || ''),
     groups: lines(form.get('groups') || ''),
     showSeparators: form.get('showSeparators') === 'on',
+    timeShift: Number(form.get('timeShift') || 0),
+    overrides: Object.fromEntries(
+      lines(form.get('overrides') || '')
+        .map((line) => line.split('='))
+        .filter((parts) => parts.length >= 2)
+        .map((parts) => [parts.slice(0, -1).join('=').trim(), parts.at(-1).trim()]),
+    ),
   };
   const name = (form.get('name') || '').trim();
   if (name) body.name = name;
@@ -79,7 +94,10 @@ document.getElementById('form').addEventListener('submit', async (event) => {
   const stremio = document.createElement('a');
   stremio.href = data.manifestUrl.replace(/^https?:/, 'stremio:');
   stremio.textContent = 'Or install in Stremio';
-  result.append(p, code, document.createElement('br'), stremio);
+  const debug = document.createElement('a');
+  debug.href = data.manifestUrl.replace(/manifest\.json$/, 'debug');
+  debug.textContent = 'Check guide matching';
+  result.append(p, code, document.createElement('br'), stremio, document.createTextNode(' · '), debug);
 });
 </script>
 </body>
