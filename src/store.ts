@@ -1,0 +1,107 @@
+import { FetchError, type Fetcher } from './fetcher.js';
+import { parseM3u, type M3uPlaylist } from './m3u.js';
+
+interface Entry {
+  playlist: M3uPlaylist;
+  fetchedAt: number;
+  usedAt: number;
+  etag?: string;
+  lastModified?: string;
+}
+
+export interface PlaylistStoreOptions {
+  fetcher: Fetcher;
+  /** How long a playlist counts as fresh. */
+  ttlMs?: number;
+  /** Most playlists kept in memory; the least recently used is dropped first. */
+  maxEntries?: number;
+  maxBytes?: number;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+/**
+ * Caches parsed playlists by URL. Users with the same playlist URL share one
+ * copy. A stale copy is served at once while a background refresh runs, and
+ * a failed refresh keeps the last good copy.
+ */
+export class PlaylistStore {
+  private readonly entries = new Map<string, Entry>();
+  private readonly inflight = new Map<string, Promise<Entry>>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+  private readonly log: (message: string) => void;
+
+  constructor(private readonly options: PlaylistStoreOptions) {
+    this.ttlMs = options.ttlMs ?? 60 * 60 * 1000;
+    this.maxEntries = options.maxEntries ?? 50;
+    this.now = options.now ?? Date.now;
+    this.log = options.log ?? (() => {});
+  }
+
+  async get(url: string): Promise<M3uPlaylist> {
+    const cached = this.entries.get(url);
+    if (cached) {
+      cached.usedAt = this.now();
+      if (this.now() - cached.fetchedAt > this.ttlMs) {
+        this.refresh(url).catch((error: Error) => this.log(`Playlist refresh failed: ${error.message}`));
+      }
+      return cached.playlist;
+    }
+    return (await this.refresh(url)).playlist;
+  }
+
+  private refresh(url: string): Promise<Entry> {
+    const running = this.inflight.get(url);
+    if (running) return running;
+
+    const task = this.load(url).finally(() => this.inflight.delete(url));
+    this.inflight.set(url, task);
+    return task;
+  }
+
+  private async load(url: string): Promise<Entry> {
+    const previous = this.entries.get(url);
+    const result = await this.options.fetcher(url, {
+      etag: previous?.etag,
+      lastModified: previous?.lastModified,
+      maxBytes: this.options.maxBytes,
+    });
+
+    let entry: Entry;
+    if (result.status === 'not-modified') {
+      if (!previous) throw new FetchError('Source answered 304 with nothing cached');
+      entry = { ...previous, fetchedAt: this.now() };
+    } else {
+      const playlist = parseM3u(result.body.toString('utf8'));
+      if (playlist.entries.length === 0) throw new FetchError('Playlist has no entries');
+      entry = {
+        playlist,
+        fetchedAt: this.now(),
+        usedAt: this.now(),
+        etag: result.etag,
+        lastModified: result.lastModified,
+      };
+    }
+
+    this.entries.set(url, entry);
+    this.evict();
+    return entry;
+  }
+
+  private evict(): void {
+    while (this.entries.size > this.maxEntries) {
+      let oldestUrl: string | undefined;
+      let oldest = Infinity;
+      for (const [url, entry] of this.entries) {
+        if (entry.usedAt < oldest) {
+          oldest = entry.usedAt;
+          oldestUrl = url;
+        }
+      }
+      if (oldestUrl === undefined) return;
+      this.entries.delete(oldestUrl);
+    }
+  }
+}

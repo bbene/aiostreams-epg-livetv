@@ -1,0 +1,18 @@
+#EXTM3U url-tvg="https://example.com/epg6.xml.gz"
+#EXT-X-CREDENTIALS:[{"provider":"example","dns":"http://provider.example","username":"USER","password":"PASS"}]
+#EXTINF:0 CUID="0" tvg-name="EPGenius" tvg-id="EPGenius" tvg-logo="https://example.com/logo.gif" group-title="EPGenius",Play this to learn that EPGenius is a free service
+https://epgenius.org/static/1.ts
+#EXTINF:0 CUID="5346034" tvg-name="### LOCAL NETWORKS ###" tvg-id="local.gr" tvg-logo="https://example.com/sep.gif" group-title="🇺🇸 TV Guide (USA)",### LOCAL NETWORKS ###
+http://provider.example/live/USER/PASS/604294.ts
+#EXTINF:0 CUID="3170147" tvg-name="NBC [Scranton] 1080p" tvg-id="wbredt.us" tvg-logo="https://example.com/wbre.png" group-title="🇺🇸 TV Guide (USA)",NBC [Scranton] 1080p
+http://provider.example/live/USER/PASS/1820347.ts
+#EXTINF:0 CUID="3170146" tvg-name="NBC [Chicago] 1080p" tvg-id="wmaqdt.us" tvg-logo="https://example.com/wmaq.png" group-title="🇺🇸 TV Guide (USA)",NBC [Chicago] 1080p
+http://provider.example/live/USER/PASS/1820277.ts
+#EXTINF:0 CUID="3170999" tvg-name="NBC [Chicago] 720p" tvg-id="wmaqdt.us" tvg-logo="https://example.com/wmaq.png" group-title="🇺🇸 TV Guide (USA)",NBC [Chicago] 720p
+#EXTVLCOPT:http-user-agent=TestAgent/1.0
+#EXTVLCOPT:http-referrer=https://ref.example/
+http://provider.example/live/USER/PASS/1820278.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="Sky Sports, Main Event" group-title="🇬🇧 Sports",UK: Sky Sports, Main Event HD
+http://provider.example/live/USER/PASS/9001.ts
+#EXTINF:-1 tvg-chno="5" tvg-id="five.uk" group-title="🇬🇧 Sports",Channel 5
+http://provider.example/live/USER/PASS/5.ts

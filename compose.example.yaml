@@ -1,0 +1,14 @@
+# Runs the addon next to an existing AIOStreams instance.
+services:
+  epg-livetv:
+    image: ghcr.io/bbene/aiostreams-epg-livetv:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "7000:7000"
+    environment:
+      # Public URL the addon is reached at, used in generated manifest URLs.
+      BASE_URL: https://livetv.example.com
+      # Encrypts configs in addon URLs. Generate with: openssl rand -hex 32
+      SECRET_KEY: change-me
+      MAX_SOURCE_MB: 300
