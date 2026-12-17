@@ -42,6 +42,7 @@ Open `http://localhost:7000/configure`, paste your playlist URL, and copy the ma
 | `BASE_URL` | from the request | Public URL used in generated manifest URLs |
 | `SECRET_KEY` | none | Encrypts configs in addon URLs. Without it, configs are readable base64, which is only meant for local testing |
 | `MAX_SOURCE_MB` | `300` | Largest playlist or guide the addon will download, after unzipping |
+| `RELAY_CACHE_MB` | `256` | Memory for shared HLS segments |
 | `CACHE_DIR` | `/data` in Docker, `./cache` otherwise | Where imported guides are kept |
 
 ## Browser players and the stream relay
@@ -54,6 +55,14 @@ Turn on **Relay streams through this server** on `/configure` to fix this. Strea
 - sends the provider's required headers (user agent, referrer) itself,
 - adds CORS headers,
 - replaces provider URLs (which contain your login) with encrypted tokens.
+
+With the relay on, viewers of the same channel also **share one provider connection**:
+
+- HLS: each playlist is fetched once per refresh, the provider's redirect is remembered so it sees one session, and each segment is downloaded once and served to every viewer from memory.
+- Raw `.ts` streams: one upstream connection per channel is copied to every viewer and closed 5 seconds after the last one leaves.
+- A **▶ Watching now** group in the channel list shows what is playing, so another TV can join it without using a second connection.
+
+Two TVs on *different* channels still need two provider connections.
 
 The relay needs `SECRET_KEY`, and for browsers the addon must be served over `https`, usually through your reverse proxy with `BASE_URL` set to that address. All video passes through your server, so it uses your server's bandwidth.
 

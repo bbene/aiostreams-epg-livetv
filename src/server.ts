@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server';
 import { createApp } from './addon.js';
 import { httpDownloader, httpFetcher } from './fetcher.js';
 import { GuideStore } from './guide.js';
+import { Relay } from './relay.js';
 import { PlaylistStore } from './store.js';
 
 const port = Number(process.env.PORT ?? 7000);
@@ -25,9 +26,12 @@ const guides = new GuideStore({
   log,
 });
 
+const relay = new Relay({ segmentCacheBytes: Number(process.env.RELAY_CACHE_MB ?? 256) * 1024 * 1024 });
+
 const app = createApp({
   store,
   guides,
+  relay,
   secret: process.env.SECRET_KEY || undefined,
   baseUrl: process.env.BASE_URL || undefined,
   log,

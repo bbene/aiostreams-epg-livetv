@@ -48,7 +48,7 @@ ${encrypted ? '' : '<p class="warn">This server has no <code>SECRET_KEY</code>, 
     <small>Most providers serve both. HLS plays on more devices; the original .ts stream stays as a fallback.</small>
   </label>
   <label><input type="checkbox" name="proxyStreams"${encrypted ? '' : ' disabled'}> Relay streams through this server
-    <small>Needed for browser players such as the AIOStreams web client: adds the headers browsers require and hides your provider login from clients. Serve this addon over https for it to work in browsers.${encrypted ? '' : ' Needs SECRET_KEY on the server.'}</small>
+    <small>Needed for browser players such as the AIOStreams web client: adds the headers browsers require and hides your provider login from clients, and lets TVs watching the same channel share one provider connection. Serve this addon over https for it to work in browsers.${encrypted ? '' : ' Needs SECRET_KEY on the server.'}</small>
   </label>
   <label><input type="checkbox" name="showSeparators"> Show separator rows and info channels</label>
   <label>Addon name (optional)

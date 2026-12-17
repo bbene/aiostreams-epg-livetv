@@ -17,7 +17,8 @@ describe('helpers', () => {
     expect(unseal(token, 'other')).toBeUndefined();
     expect(unsealTarget(seal('{"not":"a target"}', SECRET), SECRET)).toBeUndefined();
     const target = { url: 'http://x.example/a.ts', headers: { 'User-Agent': 'UA' } };
-    expect(unsealTarget(sealTarget(target, SECRET), SECRET)).toEqual(target);
+    expect(unsealTarget(sealTarget(target, SECRET), SECRET)).toEqual({ ...target, kind: 'stream' });
+    expect(unsealTarget(sealTarget({ ...target, kind: 'segment' }, SECRET), SECRET)?.kind).toBe('segment');
   });
 
   it('names playlists and segments', () => {
@@ -136,6 +137,41 @@ describe('proxy route', () => {
 
     const segmentRequest = seen.find((r) => r.url === '/hls/tok123/low/seg1.ts')!;
     expect(segmentRequest.headers['user-agent']).toBe('ProviderUA/2');
+  });
+
+  it('lets two viewers of a channel share one upstream session', async () => {
+    const { app, cfg } = setup(true);
+    seen.length = 0;
+    const urls = await Promise.all(
+      [1, 2].map(async () => ((await (await app.request(`/${cfg}/stream/tv/epgx:7.json`)).json()) as any).streams[0].url),
+    );
+    const masters = await Promise.all(urls.map(async (url: string) => (await app.request(local(url))).text()));
+    const variants = await Promise.all(masters.map(async (m) => (await app.request(local(m.split('\n')[2]!))).text()));
+    await Promise.all(variants.map((v) => app.request(local(v.split('\n')[2]!))));
+    const count = (path: string) => seen.filter((r) => r.url === path).length;
+    expect(count('/live/USER/PASS/7.m3u8')).toBe(1);
+    expect(count('/hls/tok123/low/index.m3u8')).toBe(1);
+    expect(count('/hls/tok123/low/seg1.ts')).toBe(1);
+  });
+
+  it('lists channels being relayed under Watching now', async () => {
+    const { app, cfg } = setup(true);
+    const manifest = (await (await app.request(`/${cfg}/manifest.json`)).json()) as any;
+    expect(manifest.catalogs[0].extra[0].options[0]).toBe('▶ Watching now');
+    const watching = `/${cfg}/catalog/tv/channels/genre=${encodeURIComponent('▶ Watching now')}.json`;
+    expect(((await (await app.request(watching)).json()) as any).metas).toEqual([]);
+
+    const streams = ((await (await app.request(`/${cfg}/stream/tv/epgx:7.json`)).json()) as any).streams;
+    await (await app.request(local(streams[0].url))).text();
+    const response = await app.request(watching);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(((await response.json()) as any).metas.map((m: any) => m.id)).toEqual(['epgx:7']);
+  });
+
+  it('leaves Watching now out when the relay is off', async () => {
+    const { app, cfg } = setup(false);
+    const manifest = (await (await app.request(`/${cfg}/manifest.json`)).json()) as any;
+    expect(manifest.catalogs[0].extra[0].options).not.toContain('▶ Watching now');
   });
 
   it('reports upstream failures as 502', async () => {

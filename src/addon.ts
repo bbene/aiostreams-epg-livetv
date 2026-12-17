@@ -8,20 +8,27 @@ import { FetchError } from './fetcher.js';
 import type { Guide, GuideStore, Programme } from './guide.js';
 import { headerGuideUrls, type M3uPlaylist } from './m3u.js';
 import { MatchCache, type GuideMatch } from './matcher.js';
-import { isPlaylist, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
+import { guessKind, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
+import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.3.0';
+export const ADDON_VERSION = '0.4.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
+/** Genre option listing the channels playing through the relay right now. */
+export const WATCHING_GENRE = '▶ Watching now';
+/** A channel counts as watched for this long after its last relayed request. */
+const WATCHING_WINDOW_MS = 30_000;
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
 export interface AppOptions {
   store: PlaylistStore;
   guides: GuideStore;
+  /** Shares upstream connections between viewers. One is made when not given. */
+  relay?: Relay;
   /** Encrypts configs when set. */
   secret?: string;
   /** Public base URL, such as https://tv.example.com. Derived from the request when unset. */
@@ -122,7 +129,7 @@ function channelStreams(channel: Channel, options: StreamOptions) {
     if (options.proxy) {
       // The proxy sends the provider's headers itself and adds CORS, so HLS is web-ready.
       return {
-        url: options.proxy({ url, headers: source.headers }),
+        url: options.proxy({ url, headers: source.headers, channel: channel.id }),
         name: options.addonName,
         description,
         behaviorHints: { ...behaviorHints, notWebReady: hls ? undefined : true },
@@ -212,6 +219,23 @@ export function createApp(options: AppOptions): Hono {
   const { store, secret } = options;
   const log = options.log ?? (() => {});
   const matchCache = new MatchCache();
+  const relay = options.relay ?? new Relay();
+
+  // Which channels are playing through the relay, per playlist.
+  const lastSeen = new Map<string, number>();
+  const openStreams = new Map<string, number>();
+  const watchKey = (config: UserConfig, channelId: string) => `${config.m3uUrl}\n${channelId}`;
+  const isWatched = (config: UserConfig, channelId: string) => {
+    const key = watchKey(config, channelId);
+    return (openStreams.get(key) ?? 0) > 0 || Date.now() - (lastSeen.get(key) ?? 0) < WATCHING_WINDOW_MS;
+  };
+  const relayOn = (config: UserConfig) => config.proxyStreams && Boolean(secret);
+  /** Applies the genre extra, including the Watching now option. */
+  const byGenre = (config: UserConfig, channels: Channel[], genre?: string) => {
+    if (!genre) return channels;
+    if (genre === WATCHING_GENRE) return channels.filter((channel) => isWatched(config, channel.id));
+    return channels.filter((channel) => channel.group === genre);
+  };
   const app = new Hono();
 
   // Lets browser pages on public sites (such as a hosted AIOStreams) call an
@@ -281,6 +305,7 @@ export function createApp(options: AppOptions): Hono {
     let genres: string[] = [];
     try {
       genres = channelGroups(await channelsFor(config));
+      if (relayOn(config)) genres.unshift(WATCHING_GENRE);
     } catch (error) {
       // Still serve the manifest so the addon installs; the catalog reports the error.
       log(`Manifest built without groups: ${(error as Error).message}`);
@@ -295,9 +320,9 @@ export function createApp(options: AppOptions): Hono {
     const extra = parseExtra(extraSegment);
 
     if (extra.date === undefined) {
-      let channels = await channelsFor(config);
-      if (extra.genre) channels = channels.filter((channel) => channel.group === extra.genre);
-      cached(c, 300);
+      const channels = byGenre(config, await channelsFor(config), extra.genre);
+      if (extra.genre === WATCHING_GENRE) c.header('Cache-Control', 'no-store');
+      else cached(c, 300);
       return c.json({ metas: channels.slice(extra.skip, extra.skip + PAGE_SIZE).map((ch) => channelMeta(ch)) });
     }
 
@@ -308,8 +333,7 @@ export function createApp(options: AppOptions): Hono {
       const wanted = new Set(extra.ids);
       channels = channels.filter((channel) => wanted.has(channel.id));
     } else {
-      if (extra.genre) channels = channels.filter((channel) => channel.group === extra.genre);
-      channels = channels.slice(extra.skip, extra.skip + PAGE_SIZE);
+      channels = byGenre(config, channels, extra.genre).slice(extra.skip, extra.skip + PAGE_SIZE);
     }
     const dayStart = extra.date;
     const dayEnd = dayStart + DAY;
@@ -323,7 +347,8 @@ export function createApp(options: AppOptions): Hono {
         : [];
       return { ...channelMeta(channel, match), videos };
     });
-    cached(c, 900);
+    if (extra.genre === WATCHING_GENRE) c.header('Cache-Control', 'no-store');
+    else cached(c, 900);
     return c.json({ metasDetailed });
   };
 
@@ -348,7 +373,8 @@ export function createApp(options: AppOptions): Hono {
     const configSegment = c.req.param('config')!;
     let proxy: StreamOptions['proxy'];
     if (config.proxyStreams && secret) {
-      proxy = (target) => `${base}/${configSegment}/proxy/${sealTarget(target, secret)}/${proxyFileName(target.url)}`;
+      proxy = (target) =>
+        `${base}/${configSegment}/proxy/${sealTarget({ ...target, kind: guessKind(target.url) }, secret)}/${proxyFileName(target.url)}`;
     } else if (config.proxyStreams) {
       log('Stream proxy is on in the config but the server has no SECRET_KEY: serving direct streams');
     }
@@ -388,48 +414,59 @@ export function createApp(options: AppOptions): Hono {
     const target = unsealTarget(c.req.param('token'), secret);
     if (!target) return c.json({ error: 'Invalid stream token' }, 400);
 
-    const headers = new Headers({ 'user-agent': 'Mozilla/5.0' });
-    for (const [name, value] of Object.entries(target.headers)) headers.set(name, value);
+    // Marks a continuous stream as open until the viewer disconnects or it ends.
+    let streamDone: (() => void) | undefined;
+    if (target.channel) {
+      const key = watchKey(config, target.channel);
+      lastSeen.set(key, Date.now());
+      if (target.kind === 'stream') {
+        openStreams.set(key, (openStreams.get(key) ?? 0) + 1);
+        let finished = false;
+        streamDone = () => {
+          if (finished) return;
+          finished = true;
+          const left = (openStreams.get(key) ?? 1) - 1;
+          if (left > 0) openStreams.set(key, left);
+          else openStreams.delete(key);
+          lastSeen.set(key, Date.now());
+        };
+        if (c.req.raw.signal.aborted) streamDone();
+        else c.req.raw.signal.addEventListener('abort', streamDone, { once: true });
+      }
+    }
+    if (lastSeen.size > 1000) {
+      for (const [key, at] of lastSeen) if (Date.now() - at > WATCHING_WINDOW_MS) lastSeen.delete(key);
+    }
+
+    const cors = { 'access-control-allow-origin': '*', 'cache-control': 'no-store' };
     const range = c.req.header('range');
-    if (range) headers.set('range', range);
-    let upstream: Response;
     try {
-      upstream = await fetch(target.url, { headers, redirect: 'follow', signal: c.req.raw.signal });
+      if (target.kind === 'playlist') {
+        const playlist = await relay.playlist(target);
+        const base = baseUrlFor(c, options.baseUrl);
+        const configSegment = c.req.param('config');
+        const text = rewritePlaylist(playlist.text, playlist.url, (url, kind) => {
+          const token = sealTarget({ url, headers: target.headers, kind, channel: target.channel }, secret);
+          return `${base}/${configSegment}/proxy/${token}/${kind === 'playlist' ? 'index.m3u8' : proxyFileName(url)}`;
+        });
+        return new Response(text, { headers: { ...cors, 'content-type': 'application/vnd.apple.mpegurl' } });
+      }
+      const result: BodyResult =
+        target.kind === 'segment'
+          ? await relay.segment(target, range, c.req.raw.signal)
+          : await relay.stream(target, range, c.req.raw.signal);
+      for (const [name, value] of Object.entries(cors)) result.headers.set(name, value);
+      let body = result.body as BodyInit | null;
+      if (streamDone && result.body instanceof ReadableStream) {
+        const onEnd = streamDone;
+        body = result.body.pipeThrough(new TransformStream({ flush: onEnd }));
+      }
+      return new Response(body, { status: result.status, headers: result.headers });
     } catch (error) {
-      return c.json({ error: `Could not reach the stream: ${(error as Error).message}` }, 502);
+      streamDone?.();
+      if (error instanceof RelayError) return c.json({ error: error.message }, 502);
+      throw error;
     }
-    if (!upstream.ok) {
-      await upstream.body?.cancel();
-      return c.json({ error: `Stream answered HTTP ${upstream.status}` }, 502);
-    }
-
-    const finalUrl = upstream.url || target.url;
-    if (isPlaylist(finalUrl, upstream.headers.get('content-type'))) {
-      const base = baseUrlFor(c, options.baseUrl);
-      const configSegment = c.req.param('config');
-      const text = rewritePlaylist(
-        await upstream.text(),
-        finalUrl,
-        (url) => `${base}/${configSegment}/proxy/${sealTarget({ url, headers: target.headers }, secret)}/${proxyFileName(url)}`,
-      );
-      return new Response(text, {
-        headers: {
-          'content-type': 'application/vnd.apple.mpegurl',
-          'cache-control': 'no-store',
-          'access-control-allow-origin': '*',
-        },
-      });
-    }
-
-    const out = new Headers({ 'access-control-allow-origin': '*', 'cache-control': 'no-store' });
-    // fetch() un-gzips bodies, so a compressed Content-Length would be wrong.
-    const names = ['content-type', 'content-range', 'accept-ranges'];
-    if (!upstream.headers.get('content-encoding')) names.push('content-length');
-    for (const name of names) {
-      const value = upstream.headers.get(name);
-      if (value) out.set(name, value);
-    }
-    return new Response(upstream.body, { status: upstream.status, headers: out });
   });
 
   app.get('/:config/debug', async (c) => {
