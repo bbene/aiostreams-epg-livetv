@@ -60,7 +60,7 @@ With the relay on, viewers of the same channel also **share one provider connect
 
 - HLS: each playlist is fetched once per refresh, the provider's redirect is remembered so it sees one session, and each segment is downloaded once and served to every viewer from memory.
 - Raw `.ts` streams: one upstream connection per channel is copied to every viewer and closed 5 seconds after the last one leaves.
-- A **▶ Watching now** channel at the top of the list plays whatever another TV is watching, joining its connection. When nothing is playing it shows a "Nothing is playing right now" screen. It works in every client, including Jellyfin apps.
+- A **▶ Watching now** channel at the top of the list plays the channel another TV started most recently, sharing its connection. When that TV changes channel, Watching now follows it within a few seconds and drops the old channel, so a single-connection provider never sees two streams. It follows HLS channels; when nothing is playing (or the channel is TS only) it shows a "Nothing is playing right now" screen. It works in every client, including Jellyfin apps.
 
 Two TVs on *different* channels still need two provider connections.
 

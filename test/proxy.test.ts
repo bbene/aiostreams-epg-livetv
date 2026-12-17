@@ -72,6 +72,10 @@ describe('proxy route', () => {
         res.writeHead(200, { 'content-type': 'application/x-mpegURL' });
         return void res.end('#EXTM3U\n#EXTINF:6,\nseg1.ts\n');
       }
+      if (req.url === '/live/USER/PASS/8.m3u8') {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+        return void res.end('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:40\n#EXTINF:6,\neight40.ts\n#EXTINF:6,\neight41.ts\n');
+      }
       if (req.url === '/hls/tok123/low/seg1.ts') {
         res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': '4' });
         return void res.end(Buffer.from([0x47, 1, 2, 3]));
@@ -84,9 +88,10 @@ describe('proxy route', () => {
   });
   afterAll(() => new Promise<void>((resolve) => provider.close(() => resolve())));
 
-  function setup(proxyStreams: boolean, withSecret = true) {
+  function setup(proxyStreams: boolean, withSecret = true, withEight = false) {
     const secret = withSecret ? SECRET : undefined;
-    const m3u = `#EXTM3U\n#EXTINF:-1 CUID="7" tvg-id="seven.us",Seven\n#EXTVLCOPT:http-user-agent=ProviderUA/2\n${origin}/live/USER/PASS/7.ts\n`;
+    let m3u = `#EXTM3U\n#EXTINF:-1 CUID="7" tvg-id="seven.us",Seven\n#EXTVLCOPT:http-user-agent=ProviderUA/2\n${origin}/live/USER/PASS/7.ts\n`;
+    if (withEight) m3u += `#EXTINF:-1 CUID="8" tvg-id="eight.us",Eight\n${origin}/live/USER/PASS/8.ts\n`;
     const fetcher: Fetcher = async () => ({ status: 'ok', body: Buffer.from(m3u) });
     const app = createApp({
       store: new PlaylistStore({ fetcher }),
@@ -160,20 +165,21 @@ describe('proxy route', () => {
     expect(list.map((m: any) => m.id)).toEqual(['epgx:_watching', 'epgx:7']);
     expect(list[0]).toMatchObject({ name: '▶ Watching now', logo: 'https://tv.example/static/watching-now.png' });
 
-    // Nothing watched yet: the slate.
+    // Nothing watched yet: the follow playlist shows the slate.
     const idle = await app.request(`/${cfg}/stream/tv/epgx:_watching.json`);
     expect(idle.headers.get('cache-control')).toBe('no-store');
-    expect(((await idle.json()) as any).streams).toEqual([
-      { url: 'https://tv.example/slate/index.m3u8', name: 'Live TV (M3U + EPG)', description: 'Nothing is playing right now' },
-    ]);
+    const idleStreams = ((await idle.json()) as any).streams;
+    expect(idleStreams).toHaveLength(1);
+    expect(idleStreams[0].url).toBe(`https://tv.example/${cfg}/follow/index.m3u8`);
+    expect(idleStreams[0].description).toContain('nothing is playing right now');
+    expect(await (await app.request(local(idleStreams[0].url))).text()).toContain('https://tv.example/slate/segment.ts?n=');
 
-    // Another TV starts channel 7.
+    // Another TV starts channel 7, and Watching now names it.
     const streams = ((await (await app.request(`/${cfg}/stream/tv/epgx:7.json`)).json()) as any).streams;
     await (await app.request(local(streams[0].url))).text();
     const busy = ((await (await app.request(`/${cfg}/stream/tv/epgx:_watching.json`)).json()) as any).streams;
-    expect(busy).toHaveLength(2);
-    expect(busy[0].description).toBe('Now watching: Seven\nSeven\nHLS');
-    expect(busy[0].url.startsWith(`https://tv.example/${cfg}/proxy/`)).toBe(true);
+    expect(busy).toHaveLength(1);
+    expect(busy[0].description).toContain('Seven');
 
     // Its guide row covers the whole day, and it is on the same page with or without a date.
     const guide = ((await (await app.request(`/${cfg}/catalog/tv/channels/date=2026-12-17.json`)).json()) as any).metasDetailed;
@@ -183,6 +189,36 @@ describe('proxy route', () => {
       endTime: '2026-12-18T00:00:00.000Z',
       title: 'Whatever another TV is watching',
     });
+  });
+
+  it('moves Watching now to the channel tuned most recently', async () => {
+    const { app, cfg } = setup(true, true, true);
+    seen.length = 0;
+    const tune = async (id: string) => {
+      const url = ((await (await app.request(`/${cfg}/stream/tv/epgx:${id}.json`)).json()) as any).streams[0].url;
+      return (await app.request(local(url))).text();
+    };
+    const follow = async () => (await app.request(`/${cfg}/follow/index.m3u8`)).text();
+
+    await tune('7');
+    const onSeven = await follow();
+    expect(onSeven).toMatch(/\/segment\.ts$/m);
+    expect(onSeven).not.toContain('#EXT-X-DISCONTINUITY\n');
+    const segment = await app.request(local(onSeven.trim().split('\n').at(-1)!));
+    expect([...new Uint8Array(await segment.arrayBuffer())]).toEqual([0x47, 1, 2, 3]);
+
+    // The first TV switches to channel 8: Watching now follows it after a discontinuity.
+    await tune('8');
+    const before = seen.filter((r) => r.url.startsWith('/hls/tok123/low/index')).length;
+    const onEight = await follow();
+    expect(onEight).toContain('#EXT-X-DISCONTINUITY\n');
+    expect(onEight.split('\n').filter((l) => l.startsWith('#EXTINF'))).toHaveLength(3);
+    // Channel 7 is no longer fetched for Watching now.
+    await follow();
+    expect(seen.filter((r) => r.url.startsWith('/hls/tok123/low/index')).length).toBe(before);
+    const description = ((await (await app.request(`/${cfg}/stream/tv/epgx:_watching.json`)).json()) as any).streams[0]
+      .description;
+    expect(description).toContain('Eight');
   });
 
   it('serves an endless slate playlist and its segment', async () => {

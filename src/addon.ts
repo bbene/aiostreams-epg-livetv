@@ -9,12 +9,13 @@ import { FetchError } from './fetcher.js';
 import type { Guide, GuideStore, Programme } from './guide.js';
 import { headerGuideUrls, type M3uPlaylist } from './m3u.js';
 import { MatchCache, type GuideMatch } from './matcher.js';
-import { guessKind, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
+import { FollowSession, firstVariant, mediaSegments, type SourceSegment } from './follow.js';
+import { guessKind, isPlaylistUrl, proxyFileName, rewritePlaylist, sealTarget, unsealTarget, type ProxyTarget } from './proxy.js';
 import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.5.0';
+export const ADDON_VERSION = '0.6.0';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -247,19 +248,30 @@ export function createApp(options: AppOptions): Hono {
   const lastSeen = new Map<string, number>();
   const openStreams = new Map<string, number>();
   const watchKey = (config: UserConfig, channelId: string) => `${config.m3uUrl}\n${channelId}`;
+  /** When a TV last asked for a channel's streams, which is when it tuned in. */
+  const tunedAt = new Map<string, number>();
   const relayOn = (config: UserConfig) => config.proxyStreams && Boolean(secret);
-  /** Channels playing through the relay now, most recently active first. */
-  const watchedChannels = (config: UserConfig, channels: Channel[]) =>
-    channels
-      .map((channel) => {
-        const key = watchKey(config, channel.id);
-        const open = (openStreams.get(key) ?? 0) > 0;
-        const seen = lastSeen.get(key) ?? 0;
-        return { channel, at: open ? Infinity : seen, live: open || Date.now() - seen < WATCHING_WINDOW_MS };
-      })
-      .filter((w) => w.live)
-      .sort((a, b) => b.at - a.at)
-      .map((w) => w.channel);
+  /**
+   * The channel Watching now should show: of the channels playing through the
+   * relay now, the one a TV tuned to most recently.
+   */
+  const primaryChannel = (config: UserConfig, channels: Channel[]): Channel | undefined => {
+    let best: Channel | undefined;
+    let bestAt = -1;
+    for (const channel of channels) {
+      const key = watchKey(config, channel.id);
+      const playing = (openStreams.get(key) ?? 0) > 0 || Date.now() - (lastSeen.get(key) ?? 0) < WATCHING_WINDOW_MS;
+      if (!playing) continue;
+      const at = tunedAt.get(key) ?? 0;
+      if (at > bestAt) {
+        best = channel;
+        bestAt = at;
+      }
+    }
+    return best;
+  };
+  const followSessions = new Map<string, FollowSession>();
+  const followHeaders = new Map<string, Record<string, string>>();
   /** Puts the Watching now channel first when the relay is on. */
   const withWatching = (config: UserConfig, base: string, channels: Channel[]): Channel[] =>
     relayOn(config)
@@ -457,30 +469,24 @@ export function createApp(options: AppOptions): Hono {
 
     if (relayOn(config) && (id === WATCHING_ID || id.startsWith(`${WATCHING_ID}:`))) {
       c.header('Cache-Control', 'no-store');
-      const opts = streamOptions(c, config);
-      const watched = watchedChannels(config, channels);
-      if (watched.length === 0) {
-        return c.json({
-          streams: [
-            {
-              url: `${baseUrlFor(c, options.baseUrl)}/slate/index.m3u8`,
-              name: opts.addonName,
-              description: 'Nothing is playing right now',
-            },
-          ],
-        });
-      }
-      // The most recently watched channel plays first; the others are alternatives.
+      const primary = primaryChannel(config, channels);
       return c.json({
-        streams: watched.flatMap((ch) =>
-          channelStreams(ch, opts).map((stream) => ({ ...stream, description: `Now watching: ${ch.name}\n${stream.description}` })),
-        ),
+        streams: [
+          {
+            url: `${baseUrlFor(c, options.baseUrl)}/${c.req.param('config')}/follow/index.m3u8`,
+            name: config.name ?? DEFAULT_NAME,
+            description: primary
+              ? `Following the newest channel on another TV (now ${primary.name})`
+              : 'Follows the newest channel on another TV (nothing is playing right now)',
+          },
+        ],
       });
     }
 
     const channel = channels.find((ch) => ch.id === id);
     if (channel) {
-      cached(c, 60);
+      tunedAt.set(watchKey(config, channel.id), Date.now());
+      c.header('Cache-Control', 'no-store');
       return c.json({ streams: channelStreams(channel, streamOptions(c, config)) });
     }
 
@@ -491,7 +497,8 @@ export function createApp(options: AppOptions): Hono {
     if (parent) {
       const start = Number(programme[2]) * 1000;
       if (start <= Date.now() + DAY && start + DAY >= Date.now()) {
-        cached(c, 60);
+        tunedAt.set(watchKey(config, parent.id), Date.now());
+        c.header('Cache-Control', 'no-store');
         return c.json({ streams: channelStreams(parent, streamOptions(c, config)) });
       }
     }
@@ -559,6 +566,70 @@ export function createApp(options: AppOptions): Hono {
       if (error instanceof RelayError) return c.json({ error: error.message }, 502);
       throw error;
     }
+  });
+
+  // The Watching now channel's playlist: the newest channel another TV is
+  // playing, switching with a discontinuity when that changes, or the slate.
+  app.get('/:config/follow/index.m3u8', async (c) => {
+    const config = decodeConfig(c.req.param('config'), secret);
+    if (!secret || !relayOn(config)) return c.json({ error: 'Stream proxy is off' }, 403);
+    const channels = await channelsFor(config);
+    const primary = primaryChannel(config, channels);
+    const base = baseUrlFor(c, options.baseUrl);
+    const configSegment = c.req.param('config');
+
+    let session = followSessions.get(config.m3uUrl);
+    if (!session) {
+      session = new FollowSession();
+      followSessions.set(config.m3uUrl, session);
+    }
+
+    let sourceId = 'slate';
+    let segments: SourceSegment[] | undefined;
+    let headers: Record<string, string> = {};
+    const source = primary?.sources.find((src) => xtreamHlsUrl(src.url) || isPlaylistUrl(src.url));
+    if (primary && source) {
+      headers = source.headers;
+      const url = (config.xtreamHls && xtreamHlsUrl(source.url)) || (isPlaylistUrl(source.url) ? source.url : xtreamHlsUrl(source.url)!);
+      try {
+        let playlist = await relay.playlist({ url, headers });
+        const variant = firstVariant(playlist.text, playlist.url);
+        if (variant) playlist = await relay.playlist({ url: variant, headers });
+        segments = mediaSegments(playlist.text, playlist.url);
+        sourceId = primary.id;
+      } catch (error) {
+        log(`Watching now could not load ${primary.name}: ${(error as Error).message}`);
+      }
+    }
+    if (!segments || segments.length === 0) {
+      sourceId = 'slate';
+      headers = {};
+      const n = Math.floor(Date.now() / (SLATE_SECONDS * 1000));
+      segments = [n - 2, n - 1, n].map((i) => ({ uri: `slate:${i}`, duration: SLATE_SECONDS }));
+    }
+
+    session.update(sourceId, segments);
+    followHeaders.set(`${config.m3uUrl}\n${sourceId}`, headers);
+    const text = session.render((segment) => {
+      if (segment.source === 'slate') return `${base}/slate/segment.ts?n=${segment.uri.slice('slate:'.length)}`;
+      const token = sealTarget(
+        {
+          url: segment.uri,
+          headers: followHeaders.get(`${config.m3uUrl}\n${segment.source}`) ?? {},
+          kind: 'segment',
+          channel: segment.source,
+        },
+        secret,
+      );
+      return `${base}/${configSegment}/proxy/${token}/${proxyFileName(segment.uri)}`;
+    });
+    return new Response(text, {
+      headers: {
+        'content-type': 'application/vnd.apple.mpegurl',
+        'cache-control': 'no-store',
+        'access-control-allow-origin': '*',
+      },
+    });
   });
 
   app.get('/:config/debug', async (c) => {
