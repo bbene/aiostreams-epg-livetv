@@ -16,6 +16,8 @@ Go to **Apps**, then **Discover Apps**, open the menu next to **Custom App**, an
 services:
   epg-livetv:
     image: ghcr.io/bbene/aiostreams-epg-livetv:latest
+    # Check for a newer image every time the app starts.
+    pull_policy: always
     restart: unless-stopped
     user: "568:568"
     ports:
@@ -45,4 +47,8 @@ If AIOStreams also runs on the TrueNAS box, `BASE_URL` must be an address the AI
 
 ## Updating
 
-The `latest` tag follows the main branch. To update, open the app in **Apps** and choose **Update**, or stop and start it to pull the newest image. To stay on a release, replace `latest` with a version such as `1.0.0`.
+The `latest` tag follows the main branch. TrueNAS does not show an update badge for custom YAML apps that use `latest`. With `pull_policy: always` in the YAML, stopping and starting the app pulls the newest image. A plain restart may reuse the running container, so use Stop, then Start.
+
+If your app was installed without `pull_policy: always`, open it in **Apps**, choose **Edit**, add that line under `image:`, and save. Saving redeploys the app and pulls the image.
+
+To stay on a release, replace `latest` with a version such as `1.0.0`.
