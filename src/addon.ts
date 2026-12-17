@@ -141,8 +141,14 @@ export function buildManifest(config: UserConfig | undefined, genres: string[]) 
   };
 }
 
+/** Tidies BASE_URL: adds http:// when no scheme is given and drops trailing slashes. */
+export function normalizeBaseUrl(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/, '');
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
 function baseUrlFor(c: Context, configured?: string): string {
-  if (configured) return configured.replace(/\/+$/, '');
+  if (configured) return normalizeBaseUrl(configured);
   const url = new URL(c.req.url);
   const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || url.protocol.replace(':', '');
   const host = c.req.header('x-forwarded-host')?.split(',')[0]?.trim() || url.host;

@@ -2,7 +2,7 @@ import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createApp, parseExtra } from '../src/addon.js';
+import { createApp, normalizeBaseUrl, parseExtra } from '../src/addon.js';
 import { encodeConfig } from '../src/config.js';
 import type { Fetcher } from '../src/fetcher.js';
 import { GuideStore } from '../src/guide.js';
@@ -240,5 +240,13 @@ describe('parseExtra', () => {
       date: Date.parse('2026-11-05T00:00:00Z'),
       ids: ['a:1', 'b:2'],
     });
+  });
+});
+
+describe('normalizeBaseUrl', () => {
+  it('adds a missing scheme and drops trailing slashes', () => {
+    expect(normalizeBaseUrl('192.168.1.10:37000')).toBe('http://192.168.1.10:37000');
+    expect(normalizeBaseUrl(' https://tv.example/ ')).toBe('https://tv.example');
+    expect(normalizeBaseUrl('HTTP://tv.example')).toBe('HTTP://tv.example');
   });
 });
