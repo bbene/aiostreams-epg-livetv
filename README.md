@@ -15,11 +15,10 @@ A self-hosted [AIOStreams Live TV](https://aiostreams.org/reference/addon-protoc
 
 ## Run it
 
-With Docker Compose, copy [`compose.example.yaml`](compose.example.yaml), set `BASE_URL` and `SECRET_KEY`, then:
+A multi-arch image (amd64 and arm64) is published to `ghcr.io/bbene/aiostreams-epg-livetv` on every push to `main` and every version tag.
 
-```sh
-docker compose up -d --build
-```
+- **TrueNAS SCALE:** see [docs/truenas.md](docs/truenas.md).
+- **Docker Compose:** copy [`compose.example.yaml`](compose.example.yaml), set `BASE_URL` and `SECRET_KEY`, then run `docker compose up -d`.
 
 Or with Node 22:
 
@@ -39,6 +38,7 @@ Open `http://localhost:7000/configure`, paste your playlist URL, and copy the ma
 | `BASE_URL` | from the request | Public URL used in generated manifest URLs |
 | `SECRET_KEY` | none | Encrypts configs in addon URLs. Without it, configs are readable base64, which is only meant for local testing |
 | `MAX_SOURCE_MB` | `300` | Largest playlist or guide the addon will download, after unzipping |
+| `CACHE_DIR` | `/data` in Docker | Where downloaded guides are cached (from milestone 2) |
 
 ## Using it with EPGenius
 
