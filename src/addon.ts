@@ -15,7 +15,7 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.7.2';
+export const ADDON_VERSION = '0.7.3';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';
@@ -497,6 +497,7 @@ export function createApp(options: AppOptions): Hono {
     if (relayOn(config) && (id === WATCHING_ID || id.startsWith(`${WATCHING_ID}:`))) {
       c.header('Cache-Control', 'no-store');
       const primary = primaryChannel(config, channels);
+      log(`Streams requested for Watching now (would show ${primary?.name ?? 'nothing'})`);
       return c.json({
         streams: [
           {
@@ -549,8 +550,9 @@ export function createApp(options: AppOptions): Hono {
       if (idle) {
         tunedAt.set(key, Math.max(tunedAt.get(key) ?? 0, Date.now()));
         const channelId = target.channel;
+        const client = c.req.header('user-agent') ?? 'unknown player';
         void channelsFor(config)
-          .then((all) => log(`Relay: a TV started ${all.find((ch) => ch.id === channelId)?.name ?? channelId}`))
+          .then((all) => log(`Relay: ${client} started ${all.find((ch) => ch.id === channelId)?.name ?? channelId}`))
           .catch(() => {});
       }
       lastSeen.set(key, Date.now());
