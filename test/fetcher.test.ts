@@ -59,3 +59,33 @@ describe('httpFetcher', () => {
     await expect(httpFetcher(`${base}/missing`)).rejects.toThrow('HTTP 404');
   });
 });
+
+describe('describeFetchError', () => {
+  it('names the network cause behind "fetch failed"', async () => {
+    const { describeFetchError, hostOf } = await import('../src/fetcher.js');
+    const dns = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('getaddrinfo ENOTFOUND x.example'), { code: 'ENOTFOUND' }),
+    });
+    expect(describeFetchError(dns)).toBe('DNS lookup failed (host not found) (ENOTFOUND)');
+    const many = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new AggregateError([Object.assign(new Error('x'), { code: 'ECONNREFUSED' })]), {}),
+    });
+    expect(describeFetchError(many)).toBe('connection refused (ECONNREFUSED)');
+    expect(describeFetchError(Object.assign(new Error('t'), { name: 'TimeoutError' }), 60_000)).toBe('no response within 60s');
+    expect(describeFetchError(new TypeError('fetch failed', { cause: new Error('other side closed') }))).toBe(
+      'fetch failed: other side closed',
+    );
+    expect(hostOf('http://p.example:8080/get.php?username=U&password=P')).toBe('p.example:8080');
+  });
+
+  it('reports a refused connection with the host but not the path', async () => {
+    const { httpFetcher } = await import('../src/fetcher.js');
+    // Find a free port, then close it so nothing is listening there.
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const error = await httpFetcher(`http://127.0.0.1:${port}/get.php?username=U&password=P`).catch((e: Error) => e);
+    expect((error as Error).message).toBe(`Could not reach 127.0.0.1:${port}: connection refused (ECONNREFUSED)`);
+  });
+});

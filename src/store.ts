@@ -28,6 +28,8 @@ export interface PlaylistStoreOptions {
 export class PlaylistStore {
   private readonly entries = new Map<string, Entry>();
   private readonly inflight = new Map<string, Promise<Entry>>();
+  /** Failed background refreshes: no retry before `retryAt`. */
+  private readonly failures = new Map<string, { count: number; retryAt: number }>();
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -44,8 +46,23 @@ export class PlaylistStore {
     const cached = this.entries.get(url);
     if (cached) {
       cached.usedAt = this.now();
-      if (this.now() - cached.fetchedAt > this.ttlMs) {
-        this.refresh(url).catch((error: Error) => this.log(`Playlist refresh failed: ${error.message}`));
+      const failure = this.failures.get(url);
+      if (this.now() - cached.fetchedAt > this.ttlMs && (!failure || this.now() >= failure.retryAt)) {
+        this.refresh(url).then(
+          () => {
+            if (this.failures.delete(url)) this.log('Playlist refresh is working again');
+          },
+          (error: Error) => {
+            // Back off (5, 10, 20, 40, then 60 minutes) so a down source isn't retried on every request.
+            const count = (failure?.count ?? 0) + 1;
+            const waitMs = Math.min(5 * 60_000 * 2 ** (count - 1), 60 * 60_000);
+            this.failures.set(url, { count, retryAt: this.now() + waitMs });
+            this.log(
+              `Playlist refresh failed (${count === 1 ? 'first failure' : `${count} in a row`}): ${error.message}. ` +
+                `Still serving the copy from ${Math.round((this.now() - cached.fetchedAt) / 60_000)} min ago; next try in ${waitMs / 60_000} min.`,
+            );
+          },
+        );
       }
       return cached.playlist;
     }

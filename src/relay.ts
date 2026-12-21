@@ -1,3 +1,4 @@
+import { describeFetchError, hostOf } from './fetcher.js';
 import type { ProxyTarget } from './proxy.js';
 
 /**
@@ -159,7 +160,7 @@ export class Relay {
         signal: AbortSignal.timeout(15_000),
       });
     } catch (error) {
-      throw new RelayError(`Could not reach the stream: ${(error as Error).message}`);
+      throw new RelayError(`Could not reach the stream at ${hostOf(target.url)}: ${describeFetchError(error)}`);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -219,7 +220,7 @@ export class Relay {
         signal: AbortSignal.timeout(60_000),
       });
     } catch (error) {
-      throw new RelayError(`Could not reach the stream: ${(error as Error).message}`);
+      throw new RelayError(`Could not reach the stream at ${hostOf(target.url)}: ${describeFetchError(error)}`);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -279,7 +280,7 @@ export class Relay {
     try {
       response = await this.opts.fetch(target.url, { headers: upstreamHeaders(target, range), redirect: 'follow', signal });
     } catch (error) {
-      throw new RelayError(`Could not reach the stream: ${(error as Error).message}`);
+      throw new RelayError(`Could not reach the stream at ${hostOf(target.url)}: ${describeFetchError(error)}`);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -378,7 +379,7 @@ class StreamHub {
         signal: this.abort.signal,
       });
     } catch (error) {
-      throw new RelayError(`Could not reach the stream: ${(error as Error).message}`);
+      throw new RelayError(`Could not reach the stream at ${hostOf(this.target.url)}: ${describeFetchError(error)}`);
     }
     if (!response.ok || !response.body) {
       await response.body?.cancel();

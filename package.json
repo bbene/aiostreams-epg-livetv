@@ -1,6 +1,6 @@
 {
   "name": "aiostreams-epg-livetv",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "AIOStreams Live TV addon for custom M3U playlists and XMLTV guides, such as those from EPGenius",
   "type": "module",
   "license": "MIT",

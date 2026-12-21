@@ -23,6 +23,83 @@ export type Fetcher = (url: string, options?: FetchOptions) => Promise<FetchResu
 
 export class FetchError extends Error {}
 
+const NETWORK_CODES: Record<string, string> = {
+  ENOTFOUND: 'DNS lookup failed (host not found)',
+  EAI_AGAIN: 'DNS lookup timed out (temporary DNS failure)',
+  ECONNREFUSED: 'connection refused',
+  ECONNRESET: 'connection reset by the server',
+  ETIMEDOUT: 'connection timed out',
+  EHOSTUNREACH: 'host unreachable',
+  ENETUNREACH: 'network unreachable',
+  EPIPE: 'connection closed by the server',
+  UND_ERR_CONNECT_TIMEOUT: 'connection timed out',
+  UND_ERR_HEADERS_TIMEOUT: 'server accepted the connection but sent no response',
+  UND_ERR_BODY_TIMEOUT: 'server stopped sending data',
+  UND_ERR_SOCKET: 'connection closed by the server',
+  CERT_HAS_EXPIRED: 'TLS certificate has expired',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'TLS certificate is self-signed',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'TLS certificate could not be verified',
+  ERR_TLS_CERT_ALTNAME_INVALID: "TLS certificate doesn't match the host name",
+};
+
+/** The host of a URL, which is safe to log (paths and queries often hold logins). */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'an invalid URL';
+  }
+}
+
+/**
+ * Explains why fetch() threw. Node reports most network failures as a bare
+ * "fetch failed" and keeps the real reason (DNS, refused, timeout, TLS) in
+ * `cause`, sometimes nested or as an AggregateError of several addresses.
+ */
+export function describeFetchError(error: unknown, timeoutMs?: number): string {
+  const err = error as Error & { cause?: unknown; code?: string };
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+    return timeoutMs ? `no response within ${Math.round(timeoutMs / 1000)}s` : 'request timed out';
+  }
+  const reasons: string[] = [];
+  const seen = new Set<unknown>();
+  const visit = (value: unknown) => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    const e = value as Error & { cause?: unknown; code?: string; errors?: unknown[] };
+    if (e.code) reasons.push(NETWORK_CODES[e.code] ? `${NETWORK_CODES[e.code]} (${e.code})` : `${e.code}: ${e.message}`);
+    for (const inner of e.errors ?? []) visit(inner);
+    visit(e.cause);
+  };
+  visit(err);
+  if (reasons.length === 0) {
+    const cause = err?.cause as Error | undefined;
+    return cause?.message ? `${err.message}: ${cause.message}` : (err?.message ?? String(error));
+  }
+  return [...new Set(reasons)].join('; ');
+}
+
+/** Network failures worth one quick retry; HTTP errors and timeouts are not. */
+function isTransient(error: unknown): boolean {
+  return /DNS lookup timed out|connection reset|closed by the server|EAI_AGAIN|ECONNRESET|UND_ERR_SOCKET/.test(
+    describeFetchError(error),
+  );
+}
+
+/** fetch() with one retry after a short pause for a dropped connection or DNS hiccup. */
+async function fetchWithRetry(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (error) {
+      if (attempt >= 2 || !isTransient(error)) {
+        throw new FetchError(`Could not reach ${hostOf(url)}: ${describeFetchError(error, timeoutMs)}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+  }
+}
+
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_BYTES = 300 * 1024 * 1024;
 const USER_AGENT = 'aiostreams-epg-livetv';
@@ -59,19 +136,11 @@ export const httpFetcher: Fetcher = async (url, options = {}) => {
   if (options.etag) headers['if-none-match'] = options.etag;
   if (options.lastModified) headers['if-modified-since'] = options.lastModified;
 
-  let response: Response;
-  try {
-    response = await fetch(resolveSourceUrl(url), {
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-    });
-  } catch (error) {
-    throw new FetchError(`Could not reach source: ${(error as Error).message}`);
-  }
+  const source = resolveSourceUrl(url);
+  const response = await fetchWithRetry(source, { headers, redirect: 'follow' }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
   if (response.status === 304) return { status: 'not-modified' };
-  if (!response.ok) throw new FetchError(`Source answered HTTP ${response.status}`);
+  if (!response.ok) throw new FetchError(`${hostOf(source)} answered HTTP ${response.status}`);
 
   const declared = Number(response.headers.get('content-length') ?? 0);
   if (declared > maxBytes) throw new FetchError(`Source is larger than ${maxBytes} bytes`);
@@ -116,18 +185,10 @@ export const httpDownloader: Downloader = async (url, dest, options = {}) => {
   if (options.etag) headers['if-none-match'] = options.etag;
   if (options.lastModified) headers['if-modified-since'] = options.lastModified;
 
-  let response: Response;
-  try {
-    response = await fetch(resolveSourceUrl(url), {
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(options.timeoutMs ?? 5 * 60_000),
-    });
-  } catch (error) {
-    throw new FetchError(`Could not reach source: ${(error as Error).message}`);
-  }
+  const source = resolveSourceUrl(url);
+  const response = await fetchWithRetry(source, { headers, redirect: 'follow' }, options.timeoutMs ?? 5 * 60_000);
   if (response.status === 304) return { status: 'not-modified' };
-  if (!response.ok || !response.body) throw new FetchError(`Source answered HTTP ${response.status}`);
+  if (!response.ok || !response.body) throw new FetchError(`${hostOf(source)} answered HTTP ${response.status}`);
 
   let total = 0;
   const limit = new Transform({

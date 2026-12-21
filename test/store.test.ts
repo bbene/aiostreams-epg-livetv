@@ -29,6 +29,44 @@ describe('PlaylistStore', () => {
     expect((await store.get('u')).entries[0]!.title).toBe('Channel 2');
   });
 
+  it('backs off after a failed refresh instead of retrying and logging on every request', async () => {
+    let now = 0;
+    let calls = 0;
+    let fail = false;
+    const logs: string[] = [];
+    const fetcher: Fetcher = async () => {
+      calls++;
+      if (fail) throw new Error('Could not reach p.example: connection refused (ECONNREFUSED)');
+      return { status: 'ok', body: body(1) };
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const store = new PlaylistStore({ fetcher, ttlMs: 1000, now: () => now, log: (m) => logs.push(m) });
+    await store.get('u');
+    fail = true;
+    now = 2000;
+    for (let i = 0; i < 5; i++) {
+      await store.get('u');
+      await tick();
+    }
+    expect(calls).toBe(2);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('connection refused');
+    expect(logs[0]).toContain('next try in 5 min');
+
+    now += 5 * 60_000;
+    await store.get('u');
+    await tick();
+    expect(calls).toBe(3);
+    expect(logs[1]).toContain('2 in a row');
+    expect(logs[1]).toContain('next try in 10 min');
+
+    fail = false;
+    now += 10 * 60_000;
+    await store.get('u');
+    await tick();
+    expect(logs[2]).toBe('Playlist refresh is working again');
+  });
+
   it('evicts the least recently used playlist', async () => {
     let calls = 0;
     const fetcher: Fetcher = async () => {
