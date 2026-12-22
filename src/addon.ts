@@ -16,7 +16,7 @@ import { Relay, RelayError, type BodyResult } from './relay.js';
 import type { PlaylistStore } from './store.js';
 
 export const ADDON_ID = 'community.aiostreams.epg-livetv';
-export const ADDON_VERSION = '0.7.5';
+export const ADDON_VERSION = '0.7.6';
 export const CATALOG_ID = 'channels';
 export const PAGE_SIZE = 100;
 const DEFAULT_NAME = 'Live TV (M3U + EPG)';

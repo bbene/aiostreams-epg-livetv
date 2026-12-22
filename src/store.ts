@@ -47,26 +47,35 @@ export class PlaylistStore {
     if (cached) {
       cached.usedAt = this.now();
       const failure = this.failures.get(url);
-      if (this.now() - cached.fetchedAt > this.ttlMs && (!failure || this.now() >= failure.retryAt)) {
-        this.refresh(url).then(
-          () => {
-            if (this.failures.delete(url)) this.log('Playlist refresh is working again');
-          },
-          (error: Error) => {
-            // Back off (5, 10, 20, 40, then 60 minutes) so a down source isn't retried on every request.
-            const count = (failure?.count ?? 0) + 1;
-            const waitMs = Math.min(5 * 60_000 * 2 ** (count - 1), 60 * 60_000);
-            this.failures.set(url, { count, retryAt: this.now() + waitMs });
-            this.log(
-              `Playlist refresh failed (${count === 1 ? 'first failure' : `${count} in a row`}): ${error.message}. ` +
-                `Still serving the copy from ${Math.round((this.now() - cached.fetchedAt) / 60_000)} min ago; next try in ${waitMs / 60_000} min.`,
-            );
-          },
-        );
+      if (
+        this.now() - cached.fetchedAt > this.ttlMs &&
+        !this.inflight.has(url) &&
+        (!failure || this.now() >= failure.retryAt)
+      ) {
+        this.backgroundRefresh(url, cached, failure?.count ?? 0);
       }
       return cached.playlist;
     }
     return (await this.refresh(url)).playlist;
+  }
+
+  /** One background refresh at a time per URL, so a failure is logged once however many requests arrive. */
+  private backgroundRefresh(url: string, cached: Entry, failures: number): void {
+    this.refresh(url).then(
+      () => {
+        if (this.failures.delete(url)) this.log('Playlist refresh is working again');
+      },
+      (error: Error) => {
+        // Back off (5, 10, 20, 40, then 60 minutes) so a down source isn't retried on every request.
+        const count = failures + 1;
+        const waitMs = Math.min(5 * 60_000 * 2 ** (count - 1), 60 * 60_000);
+        this.failures.set(url, { count, retryAt: this.now() + waitMs });
+        this.log(
+          `Playlist refresh failed (${count === 1 ? 'first failure' : `${count} in a row`}): ${error.message}. ` +
+            `Still serving the copy from ${Math.round((this.now() - cached.fetchedAt) / 60_000)} min ago; next try in ${waitMs / 60_000} min.`,
+        );
+      },
+    );
   }
 
   private refresh(url: string): Promise<Entry> {

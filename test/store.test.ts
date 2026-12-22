@@ -44,6 +44,9 @@ describe('PlaylistStore', () => {
     await store.get('u');
     fail = true;
     now = 2000;
+    // Many requests at once while the refresh is still running, then more afterwards.
+    await Promise.all(Array.from({ length: 50 }, () => store.get('u')));
+    await tick();
     for (let i = 0; i < 5; i++) {
       await store.get('u');
       await tick();
